@@ -2,18 +2,20 @@ import serial
 import serial.tools.list_ports
 import time
 import threading
-from PyQt6.QtCore import QThread, pyqtSignal
+from PyQt6.QtCore import QThread, pyqtSignal, QMutex, QWaitCondition
+from scipy.signal import windows  # Tento import zde není potřeba, ale nevadí
+import numpy as np  # Tento import zde není potřeba, ale nevadí
 
 # --- Konfigurace ---
-# Tyto konstanty používá SensorThread
 BAUD_RATE_INITIAL = 115200
-BAUD_RATE_HIGH_SPEED = 921600  # Nutné pro 1000 Hz
+# BAUD_RATE_HIGH_SPEED = 921600  # Nutné pro 1000 Hz
+BAUD_RATE_HIGH_SPEED =  230400  # Nutné pro 250 Hz
 
 
 class SensorThread(QThread):
     """
     Vlákno, které se stará o konfiguraci a čtení dat ze senzoru.
-    Určeno pro import do hlavní GUI aplikace.
+    Běží s vysokou prioritou, aby se zabránilo ztrátě vzorků.
     """
     # Signál emitující dávku nových dat (list N-tic (timestamp, Bx, By, Bz))
     newDataBatch = pyqtSignal(list)
@@ -28,9 +30,17 @@ class SensorThread(QThread):
         self.ser = None
         self.running = True
 
+        # --- ZVÝŠENÍ PRIORITY VLÁKNA ---
+        # Toto je klíčové, aby OS nezpomaloval čtení ze sériového portu,
+        # i když je aplikace na pozadí.
+        self.setPriority(QThread.Priority.TimeCriticalPriority)
+        # ---------------------------------
+
         # Příkazy pro konfiguraci
         self.CMD_SET_BAUD = f'UART;0;{BAUD_RATE_HIGH_SPEED}\r\n'.encode()
-        self.CMD_SET_RATE = b'RATE;1000\r\n'
+        # self.CMD_SET_RATE = b'RATE;1000\r\n'
+        self.CMD_SET_RATE = b'RATE;250\r\n'
+        # self.CMD_SET_RATE = b'RAT}E;500\r\n'
         self.CMD_SET_FILTER_OFF = b'DOWNSAMPLE;0\r\n'
         self.CMD_SET_PROTOCOL = b'PROTOCOL;2\r\n'
         self.CMD_SET_DATA_TYPE = b'SENSYSDATA;4\r\n'
@@ -63,6 +73,12 @@ class SensorThread(QThread):
             self.statusMessage.emit(f"Re-connecting at {BAUD_RATE_HIGH_SPEED} baud...")
             self.ser = serial.Serial(self.port, BAUD_RATE_HIGH_SPEED, timeout=1)
 
+            # Zvětšení bufferu na straně operačního systému (pokus o další stabilizaci)
+            try:
+                self.ser.set_buffer_size(rx_size=128 * 1024, tx_size=128)  # 128kB buffer
+            except Exception as e:
+                print(f"Warning: Could not set serial buffer size. {e}")
+
             # Krok 4: Odeslání zbytku konfigurace
             self.send_cmd(self.CMD_SET_RATE)
             self.send_cmd(self.CMD_SET_FILTER_OFF)
@@ -72,7 +88,7 @@ class SensorThread(QThread):
             self.statusMessage.emit("Configuration complete. Starting stream...")
             return True
         except Exception as e:
-            error_msg = f"Failed to configure sensor: {e}"
+            error_msg = f"Sensor configuration failed: {e}"
             self.connectionError.emit(error_msg)
             return False
 
@@ -85,28 +101,27 @@ class SensorThread(QThread):
         self.ser.write(self.CMD_START)
 
         data_batch = []
-        BATCH_SIZE = 100  # Jak často emitovat signál (100 vzorků = 10x/s)
+        # BATCH_SIZE = 50  # Sníženo pro častější odesílání (50ms)
+        BATCH_SIZE = 25  # Sníženo pro častější odesílání (50ms)
 
         while self.running:
             try:
+                # Čekání na data. readline() je blokující volání.
                 line = self.ser.readline().decode('ascii').strip()
 
                 if line.startswith('$PSEND'):
-                    # Zde je implementováno doporučení na robustní parsování
                     try:
                         parts = line.split(',')
                         if len(parts) >= 7:
-                            timestamp_us = int(parts[1])
+                            # timestamp_us = int(parts[1])
+                            absolute_timestamp_us = time.time_ns() // 1000
                             bx_tesla = float(parts[4])
                             by_tesla = float(parts[5])
                             bz_tesla = float(parts[6].split('*')[0])
 
-                            data_point = (timestamp_us, bx_tesla, by_tesla, bz_tesla)
+                            # data_point = (timestamp_us, bx_tesla, by_tesla, bz_tesla)
+                            data_point = (absolute_timestamp_us, bx_tesla, by_tesla, bz_tesla)
                             data_batch.append(data_point)
-
-                            if len(data_batch) >= BATCH_SIZE:
-                                self.newDataBatch.emit(data_batch)
-                                data_batch = []
 
                     except (ValueError, IndexError, TypeError):
                         # Pokud selže int() nebo float() nebo parsování,
@@ -114,10 +129,15 @@ class SensorThread(QThread):
                         # print(f"Poškozená data: {line}") # (Odkomentovat pro ladění)
                         pass
 
+                    if len(data_batch) >= BATCH_SIZE:
+                        self.newDataBatch.emit(data_batch)
+                        data_batch = []
+
             except (UnicodeDecodeError):
-                # Ignorovat poškozené řádky (např. při přepínání baud rate)
+                # Ignorovat poškozené (ne-ASCII) bajty
                 pass
             except serial.SerialException as e:
+                # Závažná chyba portu (např. odpojení kabelu)
                 self.connectionError.emit(f"Serial port error: {e}")
                 self.running = False
 
@@ -127,7 +147,7 @@ class SensorThread(QThread):
                 self.ser.write(self.CMD_STOP)
                 self.ser.close()
             except Exception as e:
-                print(f"Error while closing port: {e}")
+                print(f"Error closing port: {e}")
         self.statusMessage.emit("Sensor disconnected.")
 
     def stop(self):

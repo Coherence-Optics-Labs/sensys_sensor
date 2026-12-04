@@ -7,15 +7,15 @@ from scipy.fft import fft, fftfreq
 from scipy.signal import windows
 import math
 import time
-from queue import Queue  # Pro komunikaci s logovacím vláknem
+from queue import Queue  # OPRAVA: Chybějící import
 
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QComboBox, QLabel, QGridLayout, QCheckBox, QGroupBox,
     QFormLayout, QTabWidget, QSpacerItem, QSizePolicy, QStyleFactory,
-    QSpinBox, QRadioButton, QLineEdit, QFileDialog  # Nové importy
+    QSpinBox, QRadioButton, QLineEdit, QFileDialog, QMenu
 )
-from PyQt6.QtCore import QTimer, Qt, QSettings, QSize
+from PyQt6.QtCore import QTimer, Qt, QSettings, QSize, QFile, QTextStream
 from PyQt6.QtGui import QFont, QPalette, QColor, QIcon
 
 import pyqtgraph as pg
@@ -35,11 +35,15 @@ except ImportError:
     sys.exit(1)
 
 # --- Konfigurace pro AC Režim ---
-AC_SAMPLE_RATE = 1000.0
-AC_FFT_WINDOW_SIZE = 1024
-AC_TIME_WINDOW_SEC = 2
-AC_TIME_WINDOW_SIZE = int(AC_TIME_WINDOW_SEC * AC_SAMPLE_RATE)
-AC_FFT_UPDATE_INTERVAL_MS = 500
+# AC_SAMPLE_RATE = 1000.0
+AC_SAMPLE_RATE = 250.0
+# Velikost bufferu musí být VĚTŠÍ než největší FFT okno (4096)
+AC_BUFFER_MAX_SEC = 5  # 5 sekund = 5000 vzorků
+AC_BUFFER_SIZE = int(AC_BUFFER_MAX_SEC * AC_SAMPLE_RATE)
+# Velikost okna pro vykreslení časového grafu (nezávisle na bufferu)
+AC_TIME_PLOT_SEC = 2
+AC_TIME_PLOT_UPDATE_MS = 100  # Jak často překreslit časový graf (10 Hz)
+AC_FFT_UPDATE_INTERVAL_MS = 500  # Jak často počítat FFT (2 Hz)
 AC_FFT_SMOOTHING_FACTOR = 0.3
 
 # --- Konfigurace pro DC Režim ---
@@ -78,13 +82,22 @@ class MainWindow(QMainWindow):
         self.log_queue = None
         self.is_logging = False
 
+        # --- Logika pro styly ---
+        self.current_stylesheet_path = ""  # Pro ukládání cesty k CSS
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(self.show_style_context_menu)
+
         # --- AC Buffery ---
-        self.ac_data_time = deque(maxlen=AC_TIME_WINDOW_SIZE)
-        self.ac_data_x = deque(maxlen=AC_TIME_WINDOW_SIZE)
-        self.ac_data_y = deque(maxlen=AC_TIME_WINDOW_SIZE)
-        self.ac_data_z = deque(maxlen=AC_TIME_WINDOW_SIZE)
-        self.ac_data_b = deque(maxlen=AC_TIME_WINDOW_SIZE)
-        self.ac_fft_window = windows.hann(AC_FFT_WINDOW_SIZE)
+        # Velký buffer (5000) pro analýzu
+        self.ac_data_time = deque(maxlen=AC_BUFFER_SIZE)
+        self.ac_data_x = deque(maxlen=AC_BUFFER_SIZE)
+        self.ac_data_y = deque(maxlen=AC_BUFFER_SIZE)
+        self.ac_data_z = deque(maxlen=AC_BUFFER_SIZE)
+        self.ac_data_b = deque(maxlen=AC_BUFFER_SIZE)
+
+        # --- Dynamické FFT Okno ---
+        self.ac_fft_window_size = 1024  # Výchozí
+        self.ac_fft_window = windows.hann(self.ac_fft_window_size)
         self.ac_avg_fft_data = None
 
         # --- DC Buffery ---
@@ -104,11 +117,11 @@ class MainWindow(QMainWindow):
 
         # --- Timery ---
         self.ac_time_plot_timer = QTimer(self)
-        self.ac_time_plot_timer.setInterval(100)
+        self.ac_time_plot_timer.setInterval(AC_TIME_PLOT_UPDATE_MS)  # Pevná hodnota
         self.ac_time_plot_timer.timeout.connect(self.update_ac_time_plot)
 
         self.ac_fft_plot_timer = QTimer(self)
-        self.ac_fft_plot_timer.setInterval(AC_FFT_UPDATE_INTERVAL_MS)
+        self.ac_fft_plot_timer.setInterval(AC_FFT_UPDATE_INTERVAL_MS)  # Pevná hodnota
         self.ac_fft_plot_timer.timeout.connect(self.update_ac_fft_plot)
 
         self.dc_plot_timer = QTimer(self)
@@ -159,24 +172,35 @@ class MainWindow(QMainWindow):
 
         # Display Settings
         display_group = QGroupBox("Display Settings")
-        display_layout = QVBoxLayout()
+        display_layout = QFormLayout()
+
         theme_layout = QHBoxLayout()
         theme_layout.addWidget(QLabel("Graph Theme:"))
         self.radio_dark = QRadioButton("Dark")
         self.radio_light = QRadioButton("Light")
         theme_layout.addWidget(self.radio_dark)
         theme_layout.addWidget(self.radio_light)
-        theme_layout.addStretch()
         self.radio_dark.toggled.connect(self.apply_theme)
-        display_layout.addLayout(theme_layout)
+        display_layout.addRow(theme_layout)
+
+        # Nastavení FFT Okna
+        self.fft_window_combo = QComboBox()
+        self.fft_window_combo.addItems(["1024 (Standard, ~1.0 Hz Res)", "2048 (High Res, ~0.5 Hz Res)", "4096 (Very High Res, ~0.25 Hz Res)"])
+        self.fft_window_combo.currentTextChanged.connect(self.on_fft_window_changed)
+        display_layout.addRow("FFT Window Size:", self.fft_window_combo)
+
+        # Nastavení FFT X-Axis Zoom
+        self.fft_x_range_combo = QComboBox()
+        self.fft_x_range_combo.addItems(["Full (0-500 Hz)", "Low (0-50 Hz)", "Mains (40-60 Hz)", "Mid (50-200 Hz)", "High (200-500 Hz)"])
+        self.fft_x_range_combo.currentTextChanged.connect(self.on_fft_x_range_changed)
+        display_layout.addRow("FFT X-Axis Range:", self.fft_x_range_combo)
+
         display_group.setLayout(display_layout)
         top_control_layout.addWidget(display_group)
 
         # Data Logging
         logging_group = QGroupBox("Data Logging")
         logging_layout = QFormLayout()
-
-        # File name
         file_layout = QHBoxLayout()
         self.log_file_edit = QLineEdit("sensys_data")
         self.log_browse_button = QPushButton("Browse...")
@@ -184,20 +208,15 @@ class MainWindow(QMainWindow):
         file_layout.addWidget(self.log_file_edit)
         file_layout.addWidget(self.log_browse_button)
         logging_layout.addRow("File Name:", file_layout)
-
-        # Logging Mode
         self.log_mode_dc = QRadioButton("Log DC (10 Hz, .csv)")
         self.log_mode_ac = QRadioButton("Log AC (1000 Hz, .bin)")
         self.log_mode_dc.setChecked(True)
         logging_layout.addRow("Mode:", self.log_mode_dc)
         logging_layout.addRow("", self.log_mode_ac)
-
-        # Start/Stop Button
         self.log_start_button = QPushButton("Start Logging")
         self.log_start_button.clicked.connect(self.toggle_logging)
-        self.log_start_button.setEnabled(False)  # Povolí se až po připojení
+        self.log_start_button.setEnabled(False)
         logging_layout.addRow(self.log_start_button)
-
         logging_group.setLayout(logging_layout)
         top_control_layout.addWidget(logging_group)
 
@@ -226,7 +245,7 @@ class MainWindow(QMainWindow):
         layout = QGridLayout(self.ac_tab)
 
         self.plot_ac_time = pg.PlotWidget()
-        self.plot_ac_time.setTitle("AC Time-Domain (last 2s)")
+        self.plot_ac_time.setTitle(f"AC Time-Domain (last {AC_TIME_PLOT_SEC}s)")
         self.plot_ac_time.setLabel('left', 'Magnetic Induction (Gauss)')
         self.plot_ac_time.setLabel('bottom', 'Time (s)')
         self.plot_ac_time.showGrid(x=True, y=True)
@@ -259,7 +278,7 @@ class MainWindow(QMainWindow):
         layout.addLayout(time_chk_layout, 1, 0)
 
         self.plot_ac_fft = pg.PlotWidget()
-        self.plot_ac_fft.setTitle(f"Frequency Spectrum (FFT from Bx, Window {AC_FFT_WINDOW_SIZE}, Averaged)")
+        self.plot_ac_fft.setTitle("Frequency Spectrum (FFT)")  # Titulek se nastaví v update
         self.plot_ac_fft.setLabel('left', 'Amplitude (Gauss)')
         self.plot_ac_fft.setLabel('bottom', 'Frequency (Hz)')
         self.plot_ac_fft.showGrid(x=True, y=True)
@@ -420,6 +439,16 @@ class MainWindow(QMainWindow):
             self.log_mode_ac.setChecked(True)
         else:
             self.log_mode_dc.setChecked(True)
+        fft_window_index = settings.value("fft_window_index", 0, type=int)
+        self.fft_window_combo.setCurrentIndex(fft_window_index)
+        self.on_fft_window_changed()
+        fft_x_range_index = settings.value("fft_x_range_index", 0, type=int)
+        self.fft_x_range_combo.setCurrentIndex(fft_x_range_index)
+
+        # Načtení stylu CSS
+        stylesheet_path = settings.value("stylesheet_path", "")
+        if stylesheet_path and os.path.exists(stylesheet_path):
+            self.load_stylesheet(stylesheet_path)
 
     def save_settings(self):
         settings = QSettings("MySensorApp", "AC_DC_Analyzer")
@@ -429,6 +458,10 @@ class MainWindow(QMainWindow):
         settings.setValue("dc_time_window", self.dc_time_window_spinbox.value())
         settings.setValue("log_file", self.log_file_edit.text())
         settings.setValue("log_mode", "ac" if self.log_mode_ac.isChecked() else "dc")
+        settings.setValue("fft_window_index", self.fft_window_combo.currentIndex())
+        settings.setValue("fft_x_range_index", self.fft_x_range_combo.currentIndex())
+        # Uložení stylu CSS
+        settings.setValue("stylesheet_path", self.current_stylesheet_path)
 
     def toggle_connection(self):
         """Připojí nebo odpojí senzor."""
@@ -448,8 +481,10 @@ class MainWindow(QMainWindow):
 
             self.sensor_thread.start()
 
-            self.ac_time_plot_timer.start()
-            self.ac_fft_plot_timer.start()
+            # Spustit VŠECHNY timery s pevnými hodnotami
+            self.ac_time_plot_timer.start(AC_TIME_PLOT_UPDATE_MS)
+            self.ac_fft_plot_timer.start(AC_FFT_UPDATE_INTERVAL_MS)
+
             self.dc_plot_timer.start()
             self.status_print_timer.start()
             self.samples_last_sec = 0
@@ -457,12 +492,12 @@ class MainWindow(QMainWindow):
             self.connect_button.setText("Disconnect")
             self.com_combo.setEnabled(False)
             self.refresh_ports_button.setEnabled(False)
-            self.log_start_button.setEnabled(True)  # Povolit logování
+            self.log_start_button.setEnabled(True)
 
             self.connected = True
         else:
             if self.is_logging:
-                self.toggle_logging()  # Automaticky zastavit logování
+                self.toggle_logging()
 
             if self.sensor_thread:
                 self.sensor_thread.stop()
@@ -475,26 +510,23 @@ class MainWindow(QMainWindow):
             self.connect_button.setText("Connect")
             self.com_combo.setEnabled(True)
             self.refresh_ports_button.setEnabled(True)
-            self.log_start_button.setEnabled(False)  # Zakázat logování
+            self.log_start_button.setEnabled(False)
 
             self.connected = False
             self.ac_avg_fft_data = None
 
     def browse_log_file(self):
         """Otevře dialog pro výběr souboru."""
-        # Nastavit výchozí příponu podle zvoleného režimu
         if self.log_mode_ac.isChecked():
             default_suffix = ".bin"
-            file_filter = "Binární data (*.bin);;Všechny soubory (*)"
+            file_filter = "Binary Data (*.bin);;All Files (*)"
         else:
             default_suffix = ".csv"
-            file_filter = "CSV data (*.csv);;Všechny soubory (*)"
+            file_filter = "CSV Data (*.csv);;All Files (*)"
 
-        # Vytvořit složku 'data', pokud neexistuje
         data_dir = os.path.join(os.getcwd(), "data")
         os.makedirs(data_dir, exist_ok=True)
 
-        # Navrhnout jméno souboru
         default_name = os.path.join(data_dir, self.log_file_edit.text() + default_suffix)
 
         filepath, _ = QFileDialog.getSaveFileName(
@@ -505,17 +537,13 @@ class MainWindow(QMainWindow):
         )
 
         if filepath:
-            # Uložit pouze název souboru, ne celou cestu
-            # Cesta 'data/' se přidá až při spuštění logování
             dirname, basename = os.path.split(filepath)
-            self.log_file_edit.setText(basename.split('.')[0])  # Uložit jen jméno bez přípony
+            self.log_file_edit.setText(basename.split('.')[0])
 
     def toggle_logging(self):
         """Spustí nebo zastaví logovací vlákno."""
         if not self.is_logging:
             # --- Spuštění logování ---
-
-            # 1. Získat nastavení z GUI
             filename_base = self.log_file_edit.text()
             if not filename_base:
                 self.statusBar().showMessage("Error: Log file name cannot be empty.", 5000)
@@ -528,23 +556,19 @@ class MainWindow(QMainWindow):
                 self.log_mode = 'dc'
                 filename = filename_base + ".csv"
 
-            # Vytvořit plnou cestu do složky 'data'
             data_dir = os.path.join(os.getcwd(), "data")
             full_filepath = os.path.join(data_dir, filename)
 
-            # 2. Vytvořit frontu a vlákno
-            self.log_queue = Queue()
+            self.log_queue = Queue()  # OPRAVA: Použití importované Queue
             self.log_thread = LoggingThread(self.log_queue, full_filepath, self.log_mode, self)
             self.log_thread.loggingError.connect(
                 lambda msg: self.statusBar().showMessage(f"Log Error: {msg}", 5000)
             )
             self.log_thread.finished.connect(self.on_logging_finished)
 
-            # 3. Spustit
             self.log_thread.start()
             self.is_logging = True
 
-            # 4. Aktualizovat GUI
             self.log_start_button.setText("Stop Logging")
             self.log_start_button.setStyleSheet("background-color: #FF8888;")
             self.log_file_edit.setEnabled(False)
@@ -556,9 +580,7 @@ class MainWindow(QMainWindow):
         else:
             # --- Zastavení logování ---
             if self.log_thread:
-                self.log_thread.stop()  # Pošle 'STOP' do fronty
-
-            # GUI se aktualizuje v on_logging_finished, když vlákno skutečně skončí
+                self.log_thread.stop()
 
     def on_logging_finished(self):
         """Slot, který se zavolá po bezpečném ukončení logovacího vlákna."""
@@ -567,7 +589,7 @@ class MainWindow(QMainWindow):
         self.log_queue = None
 
         self.log_start_button.setText("Start Logging")
-        self.log_start_button.setStyleSheet("")  # Vrátit výchozí styl
+        self.log_start_button.setStyleSheet("")
         self.log_file_edit.setEnabled(True)
         self.log_browse_button.setEnabled(True)
         self.log_mode_ac.setEnabled(True)
@@ -582,7 +604,6 @@ class MainWindow(QMainWindow):
         """
         self.samples_last_sec += len(data_batch)
 
-        # Dávka pro AC logování
         ac_log_batch = []
 
         for ts, bx_tesla, by_tesla, bz_tesla in data_batch:
@@ -616,9 +637,6 @@ class MainWindow(QMainWindow):
 
             # 3. Příprava dat pro AC logování (pokud běží)
             if self.is_logging and self.log_mode == 'ac':
-                # (timestamp_us, Bx_T, By_T, Bz_T, B_T) - ukládáme v Tesla, B vypočteno z T
-                # Oprava: ukládáme v Gauss, jak je vidíme
-                # (timestamp_us, Bx_G, By_G, Bz_G, B_G)
                 ac_log_batch.append((ts, bx_gauss, by_gauss, bz_gauss, b_gauss))
 
         # 4. Odeslání AC logovací dávky do fronty (pokud logujeme AC)
@@ -626,6 +644,31 @@ class MainWindow(QMainWindow):
             self.log_queue.put(ac_log_batch)
 
     # --- AC Režim - Funkce pro Update ---
+
+    def on_fft_window_changed(self):
+        """Slot pro změnu velikosti FFT okna."""
+        try:
+            text = self.fft_window_combo.currentText()
+            self.ac_fft_window_size = int(text.split(' ')[0])
+            self.ac_fft_window = windows.hann(self.ac_fft_window_size)
+            self.ac_avg_fft_data = None  # Reset průměru
+            self.update_ac_fft_plot()  # Okamžitě překreslit
+        except Exception as e:
+            print(f"Error changing FFT window: {e}")
+
+    def on_fft_x_range_changed(self):
+        """Slot pro změnu X-ového rozsahu (zoom) FFT grafu."""
+        text = self.fft_x_range_combo.currentText()
+        if "Full" in text:
+            self.plot_ac_fft.setXRange(0, AC_SAMPLE_RATE / 2)
+        elif "Low" in text:
+            self.plot_ac_fft.setXRange(0, 50)
+        elif "Mains" in text:
+            self.plot_ac_fft.setXRange(40, 60)
+        elif "Mid" in text:
+            self.plot_ac_fft.setXRange(50, 200)
+        elif "High" in text:
+            self.plot_ac_fft.setXRange(200, 500)
 
     def update_ac_time_plot_visibility(self):
         """Aktualizuje viditelnost křivek v AC časovém grafu."""
@@ -641,7 +684,9 @@ class MainWindow(QMainWindow):
         times = np.array(self.ac_data_time)
         times_rel = times - times[0]
 
-        start_idx = max(0, len(times_rel) - AC_TIME_WINDOW_SIZE)
+        # Vykreslit pouze poslední 2 sekundy dat, i když je buffer větší
+        plot_window_samples = int(AC_TIME_PLOT_SEC * AC_SAMPLE_RATE)
+        start_idx = max(0, len(times_rel) - plot_window_samples)
 
         self.curve_ac_time_x.setData(times_rel[start_idx:], np.array(self.ac_data_x)[start_idx:])
         self.curve_ac_time_y.setData(times_rel[start_idx:], np.array(self.ac_data_y)[start_idx:])
@@ -650,7 +695,7 @@ class MainWindow(QMainWindow):
 
         if times_rel.size > 0:
             last_time = times_rel[-1]
-            start_time = max(0.0, last_time - AC_TIME_WINDOW_SEC)
+            start_time = max(0.0, last_time - AC_TIME_PLOT_SEC)
             self.plot_ac_time.setXRange(start_time, last_time)
 
         self.plot_ac_time.enableAutoRange(axis='y')
@@ -669,12 +714,12 @@ class MainWindow(QMainWindow):
         else:
             data_deque = self.ac_data_x
 
-        self.plot_ac_fft.setTitle(f"Frequency Spectrum ({source_text}, Window {AC_FFT_WINDOW_SIZE}, Averaged)")
+        self.plot_ac_fft.setTitle(f"Frequency Spectrum ({source_text}, Window {self.ac_fft_window_size}, Averaged)")
 
-        if len(data_deque) < AC_FFT_WINDOW_SIZE:
+        if len(data_deque) < self.ac_fft_window_size:
             return
 
-        y_data = np.array(list(data_deque)[-AC_FFT_WINDOW_SIZE:])
+        y_data = np.array(list(data_deque)[-self.ac_fft_window_size:])
 
         if not np.all(np.isfinite(y_data)):
             return
@@ -683,11 +728,11 @@ class MainWindow(QMainWindow):
         y_windowed = y_data_ac * self.ac_fft_window
 
         yf = fft(y_windowed)
-        xf = fftfreq(AC_FFT_WINDOW_SIZE, 1.0 / AC_SAMPLE_RATE)
+        xf = fftfreq(self.ac_fft_window_size, 1.0 / AC_SAMPLE_RATE)
 
-        N_half = AC_FFT_WINDOW_SIZE // 2
+        N_half = self.ac_fft_window_size // 2
         xf_half = xf[:N_half]
-        y_amplitude = (2.0 / AC_FFT_WINDOW_SIZE) * np.abs(yf[:N_half])
+        y_amplitude = (2.0 / self.ac_fft_window_size) * np.abs(yf[:N_half])
 
         if self.ac_avg_fft_data is None or len(self.ac_avg_fft_data) != len(y_amplitude):
             self.ac_avg_fft_data = y_amplitude
@@ -703,7 +748,8 @@ class MainWindow(QMainWindow):
         if self.ac_avg_fft_data is not None:
             self.curve_ac_fft_x.setData(xf_half, self.ac_avg_fft_data)
 
-        self.plot_ac_fft.setXRange(0, AC_SAMPLE_RATE / 2)
+        # Aplikovat zoom
+        self.on_fft_x_range_changed()
         self.plot_ac_fft.enableAutoRange(axis='y')
 
         # --- DC Režim - Funkce pro Update ---
@@ -775,7 +821,7 @@ class MainWindow(QMainWindow):
         self.label_dc_b_val.setText(f"{self.dc_last_b:+.4f}")
 
         # 2. Přidání nových DC hodnot do grafu
-        current_time = time.time()  # Použít aktuální čas systému pro DC
+        current_time = time.time()
 
         self.dc_plot_time.append(current_time)
         self.dc_plot_x.append(self.dc_last_bx)
@@ -785,7 +831,6 @@ class MainWindow(QMainWindow):
 
         # 3. Odeslání DC dat do logovací fronty (pokud logujeme DC)
         if self.is_logging and self.log_mode == 'dc':
-            # (timestamp, bx, by, bz, b_total)
             dc_data_point = (current_time, avg_x, avg_y, avg_z, avg_b)
             self.log_queue.put(dc_data_point)
 
@@ -824,10 +869,12 @@ class MainWindow(QMainWindow):
             by_val = self.dc_last_by
             bz_val = self.dc_last_bz
             log_status = "Logging" if self.is_logging else "Not Logging"
+            log_info = f"({self.log_mode.upper()})" if self.is_logging else ""
+
             status_msg = (
                 f"[{now} | Status] Connected. "
                 f"Samples/s received: {self.samples_last_sec}. "
-                f"Log: {log_status} ({self.log_mode.upper() if self.is_logging else 'N/A'}). "
+                f"Log: {log_status} {log_info}. "
                 f"Last DC (Gauss): Bx={bx_val:+.4f}, By={by_val:+.4f}, Bz={bz_val:+.4f}"
             )
             print(status_msg)
@@ -841,7 +888,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Error: {message}", 5000)
 
         if self.is_logging:
-            self.toggle_logging()  # Zastavit logování
+            self.toggle_logging()
 
         self.ac_time_plot_timer.stop()
         self.ac_fft_plot_timer.stop()
@@ -851,7 +898,7 @@ class MainWindow(QMainWindow):
         self.connect_button.setText("Connect")
         self.com_combo.setEnabled(True)
         self.refresh_ports_button.setEnabled(True)
-        self.log_start_button.setEnabled(False)  # Zakázat logování
+        self.log_start_button.setEnabled(False)
 
         self.connected = False
         self.sensor_thread = None
@@ -869,12 +916,66 @@ class MainWindow(QMainWindow):
 
         if self.is_logging:
             self.log_thread.stop()
-            self.log_thread.wait(1000)  # Počkat na uložení
+            self.log_thread.wait(1000)
 
         if self.sensor_thread:
             self.sensor_thread.stop()
             self.sensor_thread.wait(2000)
         event.accept()
+
+    # --- Nové funkce pro stylování ---
+
+    def show_style_context_menu(self, position):
+        """Zobrazí kontextové menu pro výběr stylu."""
+        context_menu = QMenu(self)
+
+        # 1. Výchozí styl (bez CSS)
+        default_action = context_menu.addAction("Default (Fusion)")
+        default_action.triggered.connect(lambda: self.load_stylesheet(""))
+
+        context_menu.addSeparator()
+
+        # 2. Hledání CSS souborů ve složce 'design'
+        design_dir = resource_path("design")
+        if os.path.exists(design_dir) and os.path.isdir(design_dir):
+            for filename in os.listdir(design_dir):
+                if filename.lower().endswith(".css"):
+                    style_name = os.path.splitext(filename)[0].replace("_", " ").capitalize()
+                    full_path = os.path.join(design_dir, filename)
+
+                    action = context_menu.addAction(style_name)
+                    # Použít lambda pro předání cesty k souboru
+                    action.triggered.connect(lambda checked, path=full_path: self.load_stylesheet(path))
+        else:
+            no_css_action = context_menu.addAction("('design' folder not found)")
+            no_css_action.setEnabled(False)
+
+        context_menu.exec(self.mapToGlobal(position))
+
+    def load_stylesheet(self, file_path):
+        """Načte a aplikuje CSS soubor nebo resetuje styl."""
+        if not file_path:
+            # Reset na výchozí styl (Fusion)
+            self.setStyleSheet("")
+            self.current_stylesheet_path = ""
+            print("Style reset to default (Fusion).")
+        else:
+            # Načtení CSS ze souboru
+            css_file = QFile(file_path)
+            if not css_file.open(QFile.OpenModeFlag.ReadOnly | QFile.OpenModeFlag.Text):
+                self.statusBar().showMessage(f"Error: Cannot open style file {file_path}", 5000)
+                return
+
+            stream = QTextStream(css_file)
+            stylesheet_content = stream.readAll()
+            css_file.close()
+
+            self.setStyleSheet(stylesheet_content)
+            self.current_stylesheet_path = file_path
+            print(f"Applied style from {file_path}")
+
+        # Uložit změnu stylu (i reset)
+        self.save_settings()
 
 
 if __name__ == "__main__":
