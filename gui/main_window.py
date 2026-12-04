@@ -1,123 +1,130 @@
-import sys
+"""Main application window for the SENSYS FGM3D Magnetic Field Analyzer."""
+
+from __future__ import annotations
+
 import os
-import serial.tools.list_ports
-import numpy as np
 from collections import deque
-from scipy.fft import fft, fftfreq
-from scipy.signal import windows
-import math
-import time
 from queue import Queue
-import threading  # Import pro zámek
 
+import numpy as np
+import serial.tools.list_ports
+from PyQt6.QtCore import QFile, QSettings, Qt, QTextStream, QTimer
+from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QPushButton, QComboBox, QLabel, QGridLayout, QCheckBox, QGroupBox,
-    QFormLayout, QTabWidget, QSpacerItem, QSizePolicy, QStyleFactory,
-    QSpinBox, QRadioButton, QLineEdit, QFileDialog, QMenu
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMenu,
+    QPushButton,
+    QRadioButton,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
 )
-from PyQt6.QtCore import QTimer, Qt, QSettings, QSize, QFile, QTextStream
-from PyQt6.QtGui import QFont, QPalette, QColor, QIcon
+from scipy.signal import windows
 
-import pyqtgraph as pg
-
-# Import třídy senzoru z lokálního souboru
-try:
-    from sensor_ac import SensorThread
-except ImportError:
-    print("ERROR: File 'sensor_ac.py' not found.")
-    sys.exit(1)
-
-# Import třídy pro logování
-try:
-    from logging_thread import LoggingThread
-except ImportError:
-    print("ERROR: File 'logging_thread.py' not found.")
-    sys.exit(1)
-
-# Import VZHLEDU záložek
-from .tab_ac_analyzer import AcAnalyzerTab
-from .tab_dc_monitor import DcMonitorTab
-
-# --- Konfigurace pro AC Režim ---
-# AC_SAMPLE_RATE = 1000.0
-AC_SAMPLE_RATE = 250.0
-AC_BUFFER_MAX_SEC = 4.1  # (4100 vzorků > 4096)
-AC_BUFFER_SIZE = int(AC_BUFFER_MAX_SEC * AC_SAMPLE_RATE)
-AC_TIME_PLOT_SEC = 2
-AC_TIME_PLOT_UPDATE_MS = 200  # Jak často překreslit časový graf (10 Hz)
-AC_FFT_UPDATE_INTERVAL_MS = 500  # Jak často počítat FFT (2 Hz)
-AC_FFT_SMOOTHING_FACTOR = 0.3
-
-# --- Konfigurace pro DC Režim ---
-DC_TARGET_RATE = 5
-DC_DEFAULT_TIME_WINDOW_SEC = 60
-DC_UPDATE_INTERVAL_MS = int(1000 / DC_TARGET_RATE)
-
-# --- Obecné ---
-GAUSS_CONVERSION_FACTOR = 10000.0
-OUTLIER_THRESHOLD_GAUSS = 10.0  # Náš bezpečnostní limit
-
-
-# --- Helper funkce pro cestu k ikoně (pro PyInstaller) ---
-def resource_path(relative_path):
-    """ Získá absolutní cestu k zdroji, funguje pro dev i pro PyInstaller """
-    try:
-        base_path = sys._MEIPASS
-    except Exception:
-        base_path = os.path.abspath(".")
-
-    return os.path.join(base_path, relative_path)
+from config import (
+    AC_FFT_SMOOTHING_FACTOR,
+    AC_FFT_UPDATE_INTERVAL_MS,
+    AC_TIME_PLOT_SEC,
+    AC_TIME_PLOT_UPDATE_MS,
+    APP_TITLE,
+    DC_DEFAULT_TIME_WINDOW_SEC,
+    DC_TARGET_RATE_HZ,
+    DEFAULT_DATA_DIR,
+    DEFAULT_FFT_WINDOW_SIZE,
+    DEFAULT_SAMPLE_RATE_HZ,
+    FFT_WINDOW_SIZES,
+    GAUSS_CONVERSION_FACTOR,
+    HARD_OUTLIER_GAUSS,
+    SAMPLE_RATE_BAUD_MAP,
+    SENSOR_FULL_SCALE_GAUSS,
+    SETTINGS_APP,
+    SETTINGS_ORG,
+    SUPPORTED_SAMPLE_RATES,
+    VIRTUAL_PORT_ID,
+    VIRTUAL_PORT_LABEL,
+    get_ac_buffer_size,
+    resource_path,
+)
+from core.data_logger import DataLoggerThread, build_session_filepath
+from core.sensor_worker import SensorWorker
+from core.signal_processing import (
+    DcBlockAverager,
+    RingBuffer3D,
+    compute_fft_amplitude,
+    is_overrange_gauss,
+)
+from gui.tab_ac_analyzer import AcAnalyzerTab
+from gui.tab_dc_monitor import DcMonitorTab
+from tools.data_processor import LogViewerWindow
 
 
 class MainWindow(QMainWindow):
-    def __init__(self):
+    """Primary controller window orchestrating sensor worker, processing, logging, and GUI tabs."""
+
+    def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("SENSYS AC/DC Magnetic Field Analyzer (Software-transform)")
-        self.resize(1100, 850)
+        self.setWindowTitle(APP_TITLE)
+        icon_path = resource_path(os.path.join("img", "icon.ico"))
+        if os.path.exists(icon_path):
+            self.setWindowIcon(QIcon(icon_path))
+        self.resize(1180, 860)
 
-        self.sensor_thread = None
+        # --- Connection & Worker State ---
+        self.sensor_worker: SensorWorker | None = None
         self.connected = False
-        self.samples_last_sec = 0
+        self._disconnecting = False
+        self._current_port = ""
+        self._device_info_text = ""
+        self.sample_rate_hz = DEFAULT_SAMPLE_RATE_HZ
+        self._samples_this_sec = 0
+        self._link_stats = {
+            "checksum_errors": 0,
+            "parse_errors": 0,
+            "invalid_values": 0,
+            "dropped_samples": 0,
+        }
+        self._overrange_active = False
+        self._hw_error_text = ""
 
-        self.log_thread = None
-        self.log_queue = None
+        # --- Logging State ---
+        self.log_thread: DataLoggerThread | None = None
+        self.log_queue: Queue | None = None
         self.is_logging = False
+        self._stopping_log = False
+        self.log_mode = "dc"
+        self.log_directory = os.path.abspath(DEFAULT_DATA_DIR)
+        self._log_viewer: LogViewerWindow | None = None
 
-        self.design_dir = resource_path("design")
-        os.makedirs(self.design_dir, exist_ok=True)
+        # --- Stylesheet State ---
         self.current_stylesheet_path = ""
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self.show_style_context_menu)
 
-        # --- AC Buffery ---
-        self.ac_data_time = deque(maxlen=AC_BUFFER_SIZE)
-        self.ac_data_x = deque(maxlen=AC_BUFFER_SIZE)
-        self.ac_data_y = deque(maxlen=AC_BUFFER_SIZE)
-        self.ac_data_z = deque(maxlen=AC_BUFFER_SIZE)
-        self.ac_data_b = deque(maxlen=AC_BUFFER_SIZE)
+        # --- Signal Buffers & Processing ---
+        self.ac_buffer = RingBuffer3D(get_ac_buffer_size(self.sample_rate_hz))
+        self.ac_fft_window_size = DEFAULT_FFT_WINDOW_SIZE
+        self.ac_fft_window = windows.hann(self.ac_fft_window_size, sym=False)
+        self.ac_avg_fft_data: np.ndarray | None = None
+        self._fft_x_ranges: list[tuple[str, float, float]] = []
 
-        self.ac_fft_window_size = 1024
-        self.ac_fft_window = windows.hann(self.ac_fft_window_size)
-        self.ac_avg_fft_data = None
+        self.dc_averager = DcBlockAverager(self.sample_rate_hz, DC_TARGET_RATE_HZ)
+        dc_maxlen = int(DC_DEFAULT_TIME_WINDOW_SEC * self.dc_averager.effective_rate_hz) + 10
+        self.dc_plot_time: deque[float] = deque(maxlen=dc_maxlen)
+        self.dc_plot_x: deque[float] = deque(maxlen=dc_maxlen)
+        self.dc_plot_y: deque[float] = deque(maxlen=dc_maxlen)
+        self.dc_plot_z: deque[float] = deque(maxlen=dc_maxlen)
+        self.dc_plot_b: deque[float] = deque(maxlen=dc_maxlen)
+        self._dc_dirty = False
 
-        # --- DC Buffery ---
-        self.dc_pool_lock = threading.Lock()  # Zámek pro DC pool
-        self.dc_avg_pool_x = []
-        self.dc_avg_pool_y = []
-        self.dc_avg_pool_z = []
-        self.dc_time_window_size = DC_DEFAULT_TIME_WINDOW_SEC * int(DC_TARGET_RATE)
-        self.dc_plot_time = deque(maxlen=self.dc_time_window_size)
-        self.dc_plot_x = deque(maxlen=self.dc_time_window_size)
-        self.dc_plot_y = deque(maxlen=self.dc_time_window_size)
-        self.dc_plot_z = deque(maxlen=self.dc_time_window_size)
-        self.dc_plot_b = deque(maxlen=self.dc_time_window_size)
-        self.dc_last_bx = 0.0
-        self.dc_last_by = 0.0
-        self.dc_last_bz = 0.0
-        self.dc_last_b = 0.0
-
-        # --- Timery ---
+        # --- Timers ---
         self.ac_time_plot_timer = QTimer(self)
         self.ac_time_plot_timer.setInterval(AC_TIME_PLOT_UPDATE_MS)
         self.ac_time_plot_timer.timeout.connect(self.update_ac_time_plot)
@@ -127,692 +134,816 @@ class MainWindow(QMainWindow):
         self.ac_fft_plot_timer.timeout.connect(self.update_ac_fft_plot)
 
         self.dc_plot_timer = QTimer(self)
-        self.dc_plot_timer.setInterval(DC_UPDATE_INTERVAL_MS)
-        self.dc_plot_timer.timeout.connect(self.update_dc_tab)
+        self.dc_plot_timer.setInterval(100)
+        self.dc_plot_timer.timeout.connect(self.refresh_dc_plot)
 
-        self.status_print_timer = QTimer(self)
-        self.status_print_timer.setInterval(1000)
-        self.status_print_timer.timeout.connect(self.print_status)
+        self.diag_timer = QTimer(self)
+        self.diag_timer.setInterval(1000)
+        self.diag_timer.timeout.connect(self.update_diagnostics_bar)
 
-        self.init_ui()
+        # --- Build UI & Load Persisted Settings ---
+        self._init_ui()
+        self._init_status_diagnostics()
         self.populate_com_ports()
+        self._rebuild_rate_dependent_ui()
         self.load_settings()
+        self.apply_theme()
 
         if self.chk_auto_connect.isChecked():
-            QTimer.singleShot(100, self.toggle_connection)
+            QTimer.singleShot(150, self.toggle_connection)
 
-    def init_ui(self):
-        """Vytvoří uživatelské rozhraní."""
+    # ------------------------------------------------------------------
+    # UI Construction
+    # ------------------------------------------------------------------
+
+    def _init_ui(self) -> None:
         main_widget = QWidget()
         main_layout = QVBoxLayout(main_widget)
 
-        # --- Horní ovládací panel ---
         top_control_layout = QHBoxLayout()
 
-        # Connection Settings
+        # --- Connection Settings ---
         connection_group = QGroupBox("Connection Settings")
         connection_layout = QFormLayout()
+
         com_layout = QHBoxLayout()
         self.com_combo = QComboBox()
-        self.com_combo.setFixedWidth(100)
+        self.com_combo.setMinimumWidth(180)
         self.refresh_ports_button = QPushButton("Refresh")
-        self.refresh_ports_button.setFixedWidth(80)
+        self.refresh_ports_button.setFixedWidth(72)
         self.refresh_ports_button.clicked.connect(self.populate_com_ports)
         com_layout.addWidget(self.com_combo)
         com_layout.addWidget(self.refresh_ports_button)
+        connection_layout.addRow("Port:", com_layout)
+
+        self.sample_rate_combo = QComboBox()
+        for rate in SUPPORTED_SAMPLE_RATES:
+            baud = SAMPLE_RATE_BAUD_MAP[rate]
+            self.sample_rate_combo.addItem(f"{rate} Hz ({baud} baud)", userData=rate)
+        self.sample_rate_combo.currentIndexChanged.connect(self.on_sample_rate_changed)
+        connection_layout.addRow("Sample Rate:", self.sample_rate_combo)
+
         connect_layout = QHBoxLayout()
         self.connect_button = QPushButton("Connect")
+        self.connect_button.clicked.connect(self.toggle_connection)
         self.chk_auto_connect = QCheckBox("Auto-connect")
         connect_layout.addWidget(self.connect_button)
         connect_layout.addWidget(self.chk_auto_connect)
-        connection_layout.addRow("COM Port:", com_layout)
         connection_layout.addRow(connect_layout)
+
         connection_group.setLayout(connection_layout)
         top_control_layout.addWidget(connection_group)
 
-        # Display Settings
+        # --- Display Settings ---
         display_group = QGroupBox("Display Settings")
         display_layout = QFormLayout()
 
         theme_layout = QHBoxLayout()
-        theme_layout.addWidget(QLabel("Graph Theme:"))
         self.radio_dark = QRadioButton("Dark")
         self.radio_light = QRadioButton("Light")
+        self.radio_dark.setChecked(True)
         theme_layout.addWidget(self.radio_dark)
         theme_layout.addWidget(self.radio_light)
+        theme_layout.addStretch()
         self.radio_dark.toggled.connect(self.apply_theme)
-        display_layout.addRow(theme_layout)
+        display_layout.addRow("Graph Theme:", theme_layout)
 
         self.fft_window_combo = QComboBox()
-        self.fft_window_combo.addItems(["512 (Low, ~1.0 Hz Res)","1024 (Standard, ~1.0 Hz Res)", "2048 (High Res, ~0.5 Hz Res)", "4096 (Very High Res, ~0.25 Hz Res)"])
-        self.fft_window_combo.currentTextChanged.connect(self.on_fft_window_changed)
-        display_layout.addRow("FFT Window Size:", self.fft_window_combo)
+        self.fft_window_combo.currentIndexChanged.connect(self.on_fft_window_changed)
+        display_layout.addRow("FFT Window:", self.fft_window_combo)
 
         self.fft_x_range_combo = QComboBox()
-        self.fft_x_range_combo.addItems(["Full (0-125 Hz)", "Low (0-50 Hz)", "Mains (40-60 Hz)","High (50-125 Hz)"])
-
-        self.fft_x_range_combo.currentTextChanged.connect(self.on_fft_x_range_changed)
-        display_layout.addRow("FFT X-Axis Range:", self.fft_x_range_combo)
+        self.fft_x_range_combo.currentIndexChanged.connect(self.on_fft_x_range_changed)
+        display_layout.addRow("FFT X-Range:", self.fft_x_range_combo)
 
         display_group.setLayout(display_layout)
         top_control_layout.addWidget(display_group)
 
-        # Data Logging
-        logging_group = QGroupBox("Data Logging")
+        # --- Data Logging ---
+        logging_group = QGroupBox("Data Logging & Analysis")
         logging_layout = QFormLayout()
+
         file_layout = QHBoxLayout()
         self.log_file_edit = QLineEdit("sensys_data")
-        self.log_browse_button = QPushButton("Browse...")
+        self.log_file_edit.setMinimumWidth(140)
+        self.log_browse_button = QPushButton("Folder / Name...")
         self.log_browse_button.clicked.connect(self.browse_log_file)
         file_layout.addWidget(self.log_file_edit)
         file_layout.addWidget(self.log_browse_button)
-        logging_layout.addRow("File Name:", file_layout)
-        self.log_mode_dc = QRadioButton("Log DC (10 Hz, .csv)")
-        self.log_mode_ac = QRadioButton("Log AC (1000 Hz, .bin)")
+        logging_layout.addRow("Base Name:", file_layout)
+
+        self.chk_log_timestamp = QCheckBox("Append timestamp (prevent overwrite)")
+        self.chk_log_timestamp.setChecked(True)
+        logging_layout.addRow("", self.chk_log_timestamp)
+
+        mode_layout = QHBoxLayout()
+        self.log_mode_dc = QRadioButton("DC (10 Hz, .csv)")
+        self.log_mode_ac = QRadioButton(f"AC ({self.sample_rate_hz} Hz, .bin)")
         self.log_mode_dc.setChecked(True)
-        logging_layout.addRow("Mode:", self.log_mode_dc)
-        logging_layout.addRow("", self.log_mode_ac)
+        mode_layout.addWidget(self.log_mode_dc)
+        mode_layout.addWidget(self.log_mode_ac)
+        logging_layout.addRow("Mode:", mode_layout)
+
+        log_btn_layout = QHBoxLayout()
         self.log_start_button = QPushButton("Start Logging")
         self.log_start_button.clicked.connect(self.toggle_logging)
         self.log_start_button.setEnabled(False)
-        logging_layout.addRow(self.log_start_button)
+        self.btn_open_viewer = QPushButton("Open Log Viewer...")
+        self.btn_open_viewer.clicked.connect(self.open_log_viewer)
+        log_btn_layout.addWidget(self.log_start_button)
+        log_btn_layout.addWidget(self.btn_open_viewer)
+        logging_layout.addRow(log_btn_layout)
+
         logging_group.setLayout(logging_layout)
         top_control_layout.addWidget(logging_group)
 
         top_control_layout.addStretch()
         main_layout.addLayout(top_control_layout)
 
-        self.connect_button.clicked.connect(self.toggle_connection)
-
-        # --- Záložky (Tabs) ---
+        # --- Tabs ---
         self.tabs = QTabWidget()
-
         self.ac_tab = AcAnalyzerTab()
         self.dc_tab = DcMonitorTab()
 
-        self.tabs.addTab(self.ac_tab, "AC Analyzer (1000 Hz)")
-        self.tabs.addTab(self.dc_tab, "DC Monitor (10 Hz)")
+        self.tabs.addTab(self.ac_tab, f"AC Analyzer ({self.sample_rate_hz} Hz)")
+        self.tabs.addTab(self.dc_tab, f"DC Monitor ({DC_TARGET_RATE_HZ:.0f} Hz)")
 
-        # Propojení signálů z komponent se sloty v MainWindow
-        self.ac_tab.chk_ac_time_x.stateChanged.connect(self.update_ac_time_plot_visibility)
-        self.ac_tab.chk_ac_time_y.stateChanged.connect(self.update_ac_time_plot_visibility)
-        self.ac_tab.chk_ac_time_z.stateChanged.connect(self.update_ac_time_plot_visibility)
-        self.ac_tab.chk_ac_time_b.stateChanged.connect(self.update_ac_time_plot_visibility)
         self.ac_tab.ac_fft_source_combo.currentTextChanged.connect(self.on_ac_fft_source_changed)
-
-        self.dc_tab.chk_dc_x.stateChanged.connect(self.update_dc_plot_visibility)
-        self.dc_tab.chk_dc_y.stateChanged.connect(self.update_dc_plot_visibility)
-        self.dc_tab.chk_dc_z.stateChanged.connect(self.update_dc_plot_visibility)
-        self.dc_tab.chk_dc_b.stateChanged.connect(self.update_dc_plot_visibility)
-        self.dc_tab.dc_time_window_spinbox.valueChanged.connect(self.update_dc_x_range_and_buffer)
+        self.dc_tab.dc_time_window_spinbox.valueChanged.connect(self.update_dc_buffer_window)
 
         main_layout.addWidget(self.tabs)
         self.setCentralWidget(main_widget)
-        self.statusBar().showMessage("Ready.")
+        self.statusBar().showMessage("Ready. Select a COM port or VIRTUAL test sensor and click Connect.")
 
-    def apply_theme(self, *args):
-        """Aplikuje zvolený motiv (světlý/tmavý) na grafy."""
-        if self.radio_light.isChecked():
-            bg_color = 'w'  # Bílá
-        else:
-            bg_color = 'k'  # Černá
+    def _init_status_diagnostics(self) -> None:
+        """Add permanent diagnostic readouts to the bottom status bar."""
+        sb = self.statusBar()
 
-        self.ac_tab.plot_ac_time.setBackground(bg_color)
-        self.ac_tab.plot_ac_fft.setBackground(bg_color)
-        self.dc_tab.plot_dc_time.setBackground(bg_color)
+        self.lbl_diag_rate = QLabel("Rate: -- Hz")
+        self.lbl_diag_drops = QLabel("Dropped: 0")
+        self.lbl_diag_crc = QLabel("CRC Err: 0")
+        self.lbl_diag_range = QLabel("Range: OK")
+        self.lbl_diag_hw = QLabel("HW: OK")
+        self.lbl_diag_log = QLabel("Log: Idle")
 
-        self.update_ac_time_plot()
-        self.update_ac_fft_plot()
-        self.update_dc_tab()
+        for lbl in (
+            self.lbl_diag_rate,
+            self.lbl_diag_drops,
+            self.lbl_diag_crc,
+            self.lbl_diag_range,
+            self.lbl_diag_hw,
+            self.lbl_diag_log,
+        ):
+            lbl.setStyleSheet("padding: 0 8px; border-left: 1px solid #666;")
+            sb.addPermanentWidget(lbl)
 
-    def populate_com_ports(self):
-        current_port = self.com_combo.currentText()
+    # ------------------------------------------------------------------
+    # Dynamic Sample-Rate Configuration
+    # ------------------------------------------------------------------
+
+    def _rebuild_rate_dependent_ui(self) -> None:
+        """Synchronize AC buffer, DC averager, FFT resolution labels, X-ranges, and tab titles."""
+        fs = float(self.sample_rate_hz)
+        nyquist = fs / 2.0
+
+        # Resize AC buffer safely so even 4096 FFT always fits
+        self.ac_buffer = RingBuffer3D(get_ac_buffer_size(fs))
+        self.ac_avg_fft_data = None
+        self.dc_averager = DcBlockAverager(fs, DC_TARGET_RATE_HZ)
+        self.update_dc_buffer_window()
+
+        # Update labels
+        self.tabs.setTabText(0, f"AC Analyzer ({self.sample_rate_hz} Hz)")
+        self.tabs.setTabText(1, f"DC Monitor ({self.dc_averager.effective_rate_hz:.0f} Hz)")
+        self.log_mode_dc.setText(f"DC ({self.dc_averager.effective_rate_hz:.0f} Hz, .csv)")
+        self.log_mode_ac.setText(f"AC ({self.sample_rate_hz} Hz, .bin)")
+
+        # Rebuild FFT window combo with true resolution for current sample rate
+        prev_win = self.ac_fft_window_size
+        self.fft_window_combo.blockSignals(True)
+        self.fft_window_combo.clear()
+        selected_idx = 0
+        for idx, n in enumerate(FFT_WINDOW_SIZES):
+            df = fs / float(n)
+            self.fft_window_combo.addItem(f"{n} (Δf ≈ {df:.2f} Hz)", userData=n)
+            if n == prev_win:
+                selected_idx = idx
+        self.fft_window_combo.setCurrentIndex(selected_idx)
+        self.fft_window_combo.blockSignals(False)
+        self.on_fft_window_changed()
+
+        # Rebuild FFT X-axis zoom presets based on Nyquist
+        prev_range_idx = max(0, self.fft_x_range_combo.currentIndex())
+        ranges: list[tuple[str, float, float]] = [
+            (f"Full (0–{nyquist:.0f} Hz)", 0.0, nyquist),
+            ("Low (0–50 Hz)", 0.0, min(50.0, nyquist)),
+            ("Mains (40–60 Hz)", 40.0, min(60.0, nyquist)),
+        ]
+        if nyquist > 200.0:
+            ranges.append(("Mid (50–200 Hz)", 50.0, 200.0))
+            ranges.append((f"High (200–{nyquist:.0f} Hz)", 200.0, nyquist))
+        elif nyquist > 50.0:
+            ranges.append((f"High (50–{nyquist:.0f} Hz)", 50.0, nyquist))
+
+        self._fft_x_ranges = ranges
+        self.fft_x_range_combo.blockSignals(True)
+        self.fft_x_range_combo.clear()
+        for label, _, _ in ranges:
+            self.fft_x_range_combo.addItem(label)
+        self.fft_x_range_combo.setCurrentIndex(min(prev_range_idx, len(ranges) - 1))
+        self.fft_x_range_combo.blockSignals(False)
+        self.on_fft_x_range_changed()
+
+    def on_sample_rate_changed(self) -> None:
+        rate = self.sample_rate_combo.currentData()
+        if rate is None:
+            return
+        self.sample_rate_hz = int(rate)
+        self._rebuild_rate_dependent_ui()
+
+    # ------------------------------------------------------------------
+    # Ports & Settings
+    # ------------------------------------------------------------------
+
+    def populate_com_ports(self) -> None:
+        prev_port_id = self.com_combo.currentData()
         self.com_combo.clear()
-        ports = serial.tools.list_ports.comports()
-        for port in ports:
-            self.com_combo.addItem(port.device)
-        index = self.com_combo.findText(current_port)
-        if index != -1:
-            self.com_combo.setCurrentIndex(index)
 
-    def load_settings(self):
-        settings = QSettings("MySensorApp", "AC_DC_Analyzer")
-        last_port = settings.value("last_com_port", "")
-        if last_port:
-            index = self.com_combo.findText(last_port)
-            if index != -1:
-                self.com_combo.setCurrentIndex(index)
-        auto_connect = settings.value("auto_connect", False, type=bool)
-        self.chk_auto_connect.setChecked(auto_connect)
+        # Always offer the built-in virtual FGM3D/100 test sensor
+        self.com_combo.addItem(VIRTUAL_PORT_LABEL, userData=VIRTUAL_PORT_ID)
+
+        for port in sorted(serial.tools.list_ports.comports(), key=lambda p: p.device):
+            desc = port.description or "Serial Port"
+            label = f"{port.device} — {desc}"
+            self.com_combo.addItem(label, userData=port.device)
+
+        # Restore previous selection if still available
+        if prev_port_id:
+            idx = self.com_combo.findData(prev_port_id)
+            if idx != -1:
+                self.com_combo.setCurrentIndex(idx)
+
+    def load_settings(self) -> None:
+        settings = QSettings(SETTINGS_ORG, SETTINGS_APP)
+
+        saved_rate = settings.value("sample_rate_hz", DEFAULT_SAMPLE_RATE_HZ, type=int)
+        rate_idx = self.sample_rate_combo.findData(saved_rate)
+        if rate_idx != -1:
+            self.sample_rate_combo.setCurrentIndex(rate_idx)
+
+        last_port = settings.value("last_com_port", VIRTUAL_PORT_ID)
+        port_idx = self.com_combo.findData(last_port)
+        if port_idx != -1:
+            self.com_combo.setCurrentIndex(port_idx)
+
+        self.chk_auto_connect.setChecked(settings.value("auto_connect", False, type=bool))
+
         theme = settings.value("theme", "dark")
         if theme == "light":
             self.radio_light.setChecked(True)
         else:
             self.radio_dark.setChecked(True)
 
-        stylesheet_path = settings.value("stylesheet_path", "")
-        if stylesheet_path:
-            self.load_stylesheet(stylesheet_path)
-
         dc_window = settings.value("dc_time_window", DC_DEFAULT_TIME_WINDOW_SEC, type=int)
         self.dc_tab.dc_time_window_spinbox.setValue(dc_window)
-        self.update_dc_x_range_and_buffer(dc_window)
-        log_file = settings.value("log_file", "sensys_data")
-        self.log_file_edit.setText(log_file)
-        log_mode = settings.value("log_mode", "dc")
-        if log_mode == "ac":
+        self.update_dc_buffer_window(dc_window)
+
+        self.log_file_edit.setText(settings.value("log_file", "sensys_data"))
+        saved_dir = settings.value("log_directory", os.path.abspath(DEFAULT_DATA_DIR))
+        if saved_dir:
+            self.log_directory = str(saved_dir)
+        self.log_file_edit.setToolTip(f"Target folder: {self.log_directory}")
+
+        self.chk_log_timestamp.setChecked(settings.value("log_add_timestamp", True, type=bool))
+
+        if settings.value("log_mode", "dc") == "ac":
             self.log_mode_ac.setChecked(True)
         else:
             self.log_mode_dc.setChecked(True)
-        fft_window_index = settings.value("fft_window_index", 0, type=int)
-        self.fft_window_combo.setCurrentIndex(fft_window_index)
-        self.on_fft_window_changed()
-        fft_x_range_index = settings.value("fft_x_range_index", 0, type=int)
-        self.fft_x_range_combo.setCurrentIndex(fft_x_range_index)
 
-    def save_settings(self):
-        settings = QSettings("MySensorApp", "AC_DC_Analyzer")
-        settings.setValue("last_com_port", self.com_combo.currentText())
+        fft_win_val = settings.value("fft_window_size", DEFAULT_FFT_WINDOW_SIZE, type=int)
+        win_idx = self.fft_window_combo.findData(fft_win_val)
+        if win_idx != -1:
+            self.fft_window_combo.setCurrentIndex(win_idx)
+
+        fft_range_idx = settings.value("fft_x_range_index", 0, type=int)
+        if 0 <= fft_range_idx < self.fft_x_range_combo.count():
+            self.fft_x_range_combo.setCurrentIndex(fft_range_idx)
+
+        stylesheet_path = settings.value("stylesheet_path", "")
+        if stylesheet_path and os.path.exists(stylesheet_path):
+            self.load_stylesheet(stylesheet_path)
+
+    def save_settings(self) -> None:
+        settings = QSettings(SETTINGS_ORG, SETTINGS_APP)
+        settings.setValue("last_com_port", self.com_combo.currentData() or VIRTUAL_PORT_ID)
+        settings.setValue("sample_rate_hz", self.sample_rate_hz)
         settings.setValue("auto_connect", self.chk_auto_connect.isChecked())
         settings.setValue("theme", "light" if self.radio_light.isChecked() else "dark")
         settings.setValue("stylesheet_path", self.current_stylesheet_path)
         settings.setValue("dc_time_window", self.dc_tab.dc_time_window_spinbox.value())
         settings.setValue("log_file", self.log_file_edit.text())
+        settings.setValue("log_directory", self.log_directory)
+        settings.setValue("log_add_timestamp", self.chk_log_timestamp.isChecked())
         settings.setValue("log_mode", "ac" if self.log_mode_ac.isChecked() else "dc")
-        settings.setValue("fft_window_index", self.fft_window_combo.currentIndex())
+        settings.setValue("fft_window_size", self.ac_fft_window_size)
         settings.setValue("fft_x_range_index", self.fft_x_range_combo.currentIndex())
 
-    def toggle_connection(self):
-        """Připojí nebo odpojí senzor."""
+    def apply_theme(self, *args) -> None:
+        is_light = self.radio_light.isChecked()
+        self.ac_tab.set_theme(is_light)
+        self.dc_tab.set_theme(is_light)
+
+    # ------------------------------------------------------------------
+    # Connection Lifecycle
+    # ------------------------------------------------------------------
+
+    def toggle_connection(self) -> None:
+        if self._disconnecting:
+            return
+
         if not self.connected:
-            port = self.com_combo.currentText()
-            if not port:
-                self.statusBar().showMessage("Error: No COM port selected.", 5000)
+            port_id = self.com_combo.currentData()
+            if not port_id:
+                self.statusBar().showMessage("Error: No port selected.", 5000)
                 return
 
             self.save_settings()
+            self._reset_session_buffers()
 
-            self.sensor_thread = SensorThread(port, self)
-            self.sensor_thread.newDataBatch.connect(self.on_new_data)
-            self.sensor_thread.statusMessage.connect(self.statusBar().showMessage)
-            self.sensor_thread.connectionError.connect(self.on_connection_error)
-            self.sensor_thread.finished.connect(self.on_connection_error)
+            self._current_port = str(port_id)
+            self._device_info_text = ""
+            self.sensor_worker = SensorWorker(
+                port=self._current_port,
+                sample_rate_hz=self.sample_rate_hz,
+                parent=self,
+            )
+            self.sensor_worker.newDataBatch.connect(self.on_new_data)
+            self.sensor_worker.statusMessage.connect(self._on_status_message)
+            self.sensor_worker.deviceInfo.connect(self._on_device_info)
+            self.sensor_worker.hardwareError.connect(self._on_hardware_error)
+            self.sensor_worker.linkStats.connect(self._on_link_stats)
+            self.sensor_worker.connectionError.connect(self._on_connection_error)
+            self.sensor_worker.disconnected.connect(self._on_worker_disconnected)
 
-            self.sensor_thread.start()
+            self.sensor_worker.start()
 
             self.ac_time_plot_timer.start()
             self.ac_fft_plot_timer.start()
             self.dc_plot_timer.start()
-            self.status_print_timer.start()
-            self.samples_last_sec = 0
+            self.diag_timer.start()
 
+            self.connected = True
             self.connect_button.setText("Disconnect")
             self.com_combo.setEnabled(False)
             self.refresh_ports_button.setEnabled(False)
+            self.sample_rate_combo.setEnabled(False)
             self.log_start_button.setEnabled(True)
-
-            self.connected = True
         else:
-            if self.is_logging:
+            # Stop logging cleanly first
+            if self.is_logging and not self._stopping_log:
                 self.toggle_logging()
 
-            if self.sensor_thread:
-                self.sensor_thread.stop()
+            self._disconnecting = True
+            self.connect_button.setEnabled(False)
+            self.connect_button.setText("Disconnecting...")
 
             self.ac_time_plot_timer.stop()
             self.ac_fft_plot_timer.stop()
             self.dc_plot_timer.stop()
-            self.status_print_timer.stop()
+            self.diag_timer.stop()
 
-            self.connect_button.setText("Connect")
-            self.com_combo.setEnabled(True)
-            self.refresh_ports_button.setEnabled(True)
-            self.log_start_button.setEnabled(False)
-
-            self.connected = False
-            self.ac_avg_fft_data = None
-
-    def browse_log_file(self):
-        """Otevře dialog pro výběr souboru."""
-        if self.log_mode_ac.isChecked():
-            default_suffix = ".bin"
-            file_filter = "Binary Data (*.bin);;All Files (*)"
-        else:
-            default_suffix = ".csv"
-            file_filter = "CSV Data (*.csv);;All Files (*)"
-
-        data_dir = os.path.join(os.getcwd(), "data")
-        os.makedirs(data_dir, exist_ok=True)
-
-        default_name = os.path.join(data_dir, self.log_file_edit.text() + default_suffix)
-
-        filepath, _ = QFileDialog.getSaveFileName(
-            self,
-            "Save Log File",
-            default_name,
-            file_filter
-        )
-
-        if filepath:
-            dirname, basename = os.path.split(filepath)
-            self.log_file_edit.setText(basename.split('.')[0])
-
-    def toggle_logging(self):
-        """Spustí nebo zastaví logovací vlákno."""
-        if not self.is_logging:
-            filename_base = self.log_file_edit.text()
-            if not filename_base:
-                self.statusBar().showMessage("Error: Log file name cannot be empty.", 5000)
-                return
-
-            if self.log_mode_ac.isChecked():
-                self.log_mode = 'ac'
-                filename = filename_base + ".bin"
+            if self.sensor_worker is not None:
+                self.sensor_worker.stop()
             else:
-                self.log_mode = 'dc'
-                filename = filename_base + ".csv"
+                self._on_worker_disconnected()
 
-            data_dir = os.path.join(os.getcwd(), "data")
-            full_filepath = os.path.join(data_dir, filename)
-
-            self.log_queue = Queue()
-            self.log_thread = LoggingThread(self.log_queue, full_filepath, self.log_mode, self)
-            self.log_thread.loggingError.connect(
-                lambda msg: self.statusBar().showMessage(f"Log Error: {msg}", 5000)
-            )
-            self.log_thread.finished.connect(self.on_logging_finished)
-
-            self.log_thread.start()
-            self.is_logging = True
-
-            self.log_start_button.setText("Stop Logging")
-            self.log_start_button.setStyleSheet("background-color: #FF8888;")
-            self.log_file_edit.setEnabled(False)
-            self.log_browse_button.setEnabled(False)
-            self.log_mode_ac.setEnabled(False)
-            self.log_mode_dc.setEnabled(False)
-            self.statusBar().showMessage(f"Logging started to {full_filepath} (Mode: {self.log_mode.upper()})", 5000)
-
-        else:
-            if self.log_thread:
-                self.log_thread.stop()
-
-    def on_logging_finished(self):
-        """Slot, který se zavolá po bezpečném ukončení logovacího vlákna."""
-        self.is_logging = False
-        self.log_thread = None
-        self.log_queue = None
-
-        self.log_start_button.setText("Start Logging")
-        self.log_start_button.setStyleSheet("")
-        self.log_file_edit.setEnabled(True)
-        self.log_browse_button.setEnabled(True)
-        self.log_mode_ac.setEnabled(True)
-        self.log_mode_dc.setEnabled(True)
-        self.statusBar().showMessage("Logging stopped.", 5000)
-
-    def on_new_data(self, data_batch):
-        """
-        Slot pro příjem nových 1000Hz dat.
-        Rozděluje data do AC bufferů (pro rychlé zobrazení)
-        a DC průměrovacích "poolů".
-        """
-        self.samples_last_sec += len(data_batch)
-
-        ac_log_batch = []
-
-        for ts, bx_tesla, by_tesla, bz_tesla in data_batch:
-
-            bx_gauss = bx_tesla * GAUSS_CONVERSION_FACTOR
-            by_gauss = by_tesla * GAUSS_CONVERSION_FACTOR
-            bz_gauss = bz_tesla * GAUSS_CONVERSION_FACTOR
-
-            # --- HLAVNÍ FILTR ---
-            # Ověří, že jsou VŠECHNY hodnoty konečná čísla A
-            # že jsou v reálném rozsahu (menší než 10 G).
-            if not (math.isfinite(bx_gauss) and
-                    math.isfinite(by_gauss) and
-                    math.isfinite(bz_gauss) and
-                    abs(bx_gauss) < OUTLIER_THRESHOLD_GAUSS and
-                    abs(by_gauss) < OUTLIER_THRESHOLD_GAUSS and
-                    abs(bz_gauss) < OUTLIER_THRESHOLD_GAUSS):
-                # print(f"Warning: Zahozen odlehlý datový bod: Bx={bx_gauss:.4f}, By={by_gauss:.4f}, Bz={bz_gauss:.4f}")
-                continue  # Přeskočit tento datový bod
-
-            # Pokud data prošla, jsou zaručeně čistá
-
-            b_gauss = math.sqrt(bx_gauss ** 2 + by_gauss ** 2 + bz_gauss ** 2)
-            timestamp_sec = ts / 1_000_000.0
-
-            # 1. Plnění AC bufferů (rychlých)
-            self.ac_data_time.append(timestamp_sec)
-            self.ac_data_x.append(bx_gauss)
-            self.ac_data_y.append(by_gauss)
-            self.ac_data_z.append(bz_gauss)
-            self.ac_data_b.append(b_gauss)
-
-            # 2. Plnění DC průměrovacích poolů (POD ZÁMKEM)
-            with self.dc_pool_lock:
-                self.dc_avg_pool_x.append(bx_gauss)
-                self.dc_avg_pool_y.append(by_gauss)
-                self.dc_avg_pool_z.append(bz_gauss)
-
-            # 3. Příprava dat pro AC logování (pokud běží)
-            if self.is_logging and self.log_mode == 'ac':
-                ac_log_batch.append((ts, bx_gauss, by_gauss, bz_gauss, b_gauss))
-
-        # 4. Odeslání AC logovací dávky do fronty (pokud logujeme AC)
-        if self.is_logging and self.log_mode == 'ac' and ac_log_batch:
-            self.log_queue.put(ac_log_batch)
-
-    # --- AC Režim - Funkce pro Update ---
-
-    def on_fft_window_changed(self):
-        """Slot pro změnu velikosti FFT okna."""
-        try:
-            text = self.fft_window_combo.currentText()
-            self.ac_fft_window_size = int(text.split(' ')[0])
-            self.ac_fft_window = windows.hann(self.ac_fft_window_size)
-            self.ac_avg_fft_data = None  # Reset průměru
-            self.update_ac_fft_plot()  # Okamžitě překreslit
-        except Exception as e:
-            print(f"Error changing FFT window: {e}")
-
-    def on_fft_x_range_changed(self):
-        """Slot pro změnu X-ového rozsahu (zoom) FFT grafu."""
-        text = self.fft_x_range_combo.currentText()
-        plot_widget = self.ac_tab.plot_ac_fft
-
-        if "Full" in text:
-            plot_widget.setXRange(0, AC_SAMPLE_RATE / 2)
-        elif "Low" in text:
-            plot_widget.setXRange(0, 50)
-        elif "Mains" in text:
-            plot_widget.setXRange(40, 60)
-        # elif "Mid" in text:
-        #     plot_widget.setXRange(50, 200)
-        elif "High" in text:
-            plot_widget.setXRange(50, 125)
-
-    def update_ac_time_plot_visibility(self):
-        """Aktualizuje viditelnost křivek v AC časovém grafu."""
-        self.ac_tab.curve_ac_time_x.setVisible(self.ac_tab.chk_ac_time_x.isChecked())
-        self.ac_tab.curve_ac_time_y.setVisible(self.ac_tab.chk_ac_time_y.isChecked())
-        self.ac_tab.curve_ac_time_z.setVisible(self.ac_tab.chk_ac_time_z.isChecked())
-        self.ac_tab.curve_ac_time_b.setVisible(self.ac_tab.chk_ac_time_b.isChecked())
-
-    def update_ac_time_plot(self):
-        """Aktualizuje pouze AC časový graf (voláno rychle)."""
-        if len(self.ac_data_x) < 2:
-            return
-        times = np.array(self.ac_data_time)
-        times_rel = times - times[0]
-
-        plot_window_samples = int(AC_TIME_PLOT_SEC * AC_SAMPLE_RATE)
-        start_idx = max(0, len(times_rel) - plot_window_samples)
-
-        self.ac_tab.curve_ac_time_x.setData(times_rel[start_idx:], np.array(self.ac_data_x)[start_idx:])
-        self.ac_tab.curve_ac_time_y.setData(times_rel[start_idx:], np.array(self.ac_data_y)[start_idx:])
-        self.ac_tab.curve_ac_time_z.setData(times_rel[start_idx:], np.array(self.ac_data_z)[start_idx:])
-        self.ac_tab.curve_ac_time_b.setData(times_rel[start_idx:], np.array(self.ac_data_b)[start_idx:])
-
-        if times_rel.size > 0:
-            last_time = times_rel[-1]
-            start_time = max(0.0, last_time - AC_TIME_PLOT_SEC)
-            self.ac_tab.plot_ac_time.setXRange(start_time, last_time)
-
-        self.ac_tab.plot_ac_time.enableAutoRange(axis='y')
-
-    def on_ac_fft_source_changed(self):
+    def _reset_session_buffers(self) -> None:
+        self.ac_buffer.clear()
         self.ac_avg_fft_data = None
-        self.update_ac_fft_plot()
+        self.dc_averager.reset()
+        self.dc_plot_time.clear()
+        self.dc_plot_x.clear()
+        self.dc_plot_y.clear()
+        self.dc_plot_z.clear()
+        self.dc_plot_b.clear()
+        self._dc_dirty = False
 
-    def update_ac_fft_plot(self):
-        """Aktualizuje pouze FFT graf (voláno pomalu a průměrováno)."""
-        source_text = self.ac_tab.ac_fft_source_combo.currentText()
-        if source_text == "By":
-            data_deque = self.ac_data_y
-        elif source_text == "Bz":
-            data_deque = self.ac_data_z
-        else:
-            data_deque = self.ac_data_x
+        self.ac_tab.clear()
+        self.dc_tab.clear_plot()
+        self.dc_tab.reset_display()
 
-        self.ac_tab.plot_ac_fft.setTitle(f"Frequency Spectrum ({source_text}, Window {self.ac_fft_window_size}, Averaged)")
+        self._samples_this_sec = 0
+        self._overrange_active = False
+        self._hw_error_text = ""
+        self._link_stats = {
+            "checksum_errors": 0,
+            "parse_errors": 0,
+            "invalid_values": 0,
+            "dropped_samples": 0,
+        }
+        self._refresh_diag_labels(0)
 
-        if len(data_deque) < self.ac_fft_window_size:
-            return
+    def _on_status_message(self, msg: str) -> None:
+        self.statusBar().showMessage(msg)
 
-        y_data = np.array(list(data_deque)[-self.ac_fft_window_size:])
+    def _on_device_info(self, info: str) -> None:
+        self._device_info_text = info
+        self.statusBar().showMessage(f"Device: {info}", 8000)
 
-        # Vzhledem k filtru v on_new_data by zde již neměly být NaN/Inf
-        # ale pro jistotu necháme kontrolu
-        if not np.all(np.isfinite(y_data)):
-            print("Warning: non-finite data in FFT buffer (should not happen)")
-            return
+    def _on_hardware_error(self, device_idx: int, descriptions: list[str]) -> None:
+        summary = ", ".join(descriptions) if descriptions else "Unknown error"
+        self._hw_error_text = f"Dev {device_idx}: {summary}"
+        self.lbl_diag_hw.setText(f"HW ERR: {summary}")
+        self.lbl_diag_hw.setStyleSheet(
+            "padding: 0 8px; border-left: 1px solid #666; color: #ffffff; background-color: #c9302c; font-weight: bold;"
+        )
+        self.statusBar().showMessage(f"TDS Hardware Error (port {device_idx}): {summary}", 8000)
 
-        y_data_ac = y_data - np.mean(y_data)
-        y_windowed = y_data_ac * self.ac_fft_window
+    def _on_link_stats(self, stats: dict) -> None:
+        self._link_stats.update(stats)
 
-        yf = fft(y_windowed)
-        xf = fftfreq(self.ac_fft_window_size, 1.0 / AC_SAMPLE_RATE)
+    def _on_connection_error(self, message: str) -> None:
+        self.statusBar().showMessage(f"Connection Error: {message}", 8000)
 
-        N_half = self.ac_fft_window_size // 2
-        xf_half = xf[:N_half]
-        y_amplitude = (2.0 / self.ac_fft_window_size) * np.abs(yf[:N_half])
-
-        if self.ac_avg_fft_data is None or len(self.ac_avg_fft_data) != len(y_amplitude):
-            self.ac_avg_fft_data = y_amplitude
-        else:
-            temp_avg = (self.ac_avg_fft_data * (1 - AC_FFT_SMOOTHING_FACTOR)) + \
-                       (y_amplitude * AC_FFT_SMOOTHING_FACTOR)
-            if np.all(np.isfinite(temp_avg)):
-                self.ac_avg_fft_data = temp_avg
-            else:
-                self.ac_avg_fft_data = None
-                return
-
-        if self.ac_avg_fft_data is not None:
-            self.ac_tab.curve_ac_fft_x.setData(xf_half, self.ac_avg_fft_data)
-
-        self.on_fft_x_range_changed()
-        self.ac_tab.plot_ac_fft.enableAutoRange(axis='y')
-
-        # --- DC Režim - Funkce pro Update ---
-
-    def update_dc_plot_visibility(self):
-        """Viditelnost DC křivek."""
-        self.dc_tab.curve_dc_time_x.setVisible(self.dc_tab.chk_dc_x.isChecked())
-        self.dc_tab.curve_dc_time_y.setVisible(self.dc_tab.chk_dc_y.isChecked())
-        self.dc_tab.curve_dc_time_z.setVisible(self.dc_tab.chk_dc_z.isChecked())
-        self.dc_tab.curve_dc_time_b.setVisible(self.dc_tab.chk_dc_b.isChecked())
-
-    def update_dc_x_range_and_buffer(self, value=None):
-        """Aktualizuje časové okno a velikost bufferu pro DC graf."""
-        if value is None:
-            value = self.dc_tab.dc_time_window_spinbox.value()
-
-        self.dc_tab.plot_dc_time.setTitle(f"DC Time-Domain (last {value}s, 10 Hz)")
-
-        new_maxlen = value * int(DC_TARGET_RATE)
-
-        self.dc_plot_time = deque(self.dc_plot_time, maxlen=new_maxlen)
-        self.dc_plot_x = deque(self.dc_plot_x, maxlen=new_maxlen)
-        self.dc_plot_y = deque(self.dc_plot_y, maxlen=new_maxlen)
-        self.dc_plot_z = deque(self.dc_plot_z, maxlen=new_maxlen)
-        self.dc_plot_b = deque(self.dc_plot_b, maxlen=new_maxlen)
-
-        if self.dc_plot_timer.isActive():
-            self.update_dc_tab()
-
-    def update_dc_tab(self):
-        """
-        Aktualizuje celou DC záložku (voláno pomalu, 10x/s).
-        Provádí softwarové průměrování 1000Hz dat.
-        """
-
-        local_pool_x = []
-        local_pool_y = []
-        local_pool_z = []
-
-        with self.dc_pool_lock:
-            if not self.dc_avg_pool_x:
-                if not self.connected:
-                    self.dc_tab.label_dc_bx_val.setText("---")
-                    self.dc_tab.label_dc_by_val.setText("---")
-                    self.dc_tab.label_dc_bz_val.setText("---")
-                    self.dc_tab.label_dc_b_val.setText("---")
-                return
-
-            local_pool_x = self.dc_avg_pool_x.copy()
-            local_pool_y = self.dc_avg_pool_y.copy()
-            local_pool_z = self.dc_avg_pool_z.copy()
-
-            self.dc_avg_pool_x.clear()
-            self.dc_avg_pool_y.clear()
-            self.dc_avg_pool_z.clear()
-
-        avg_x = np.mean(local_pool_x)
-        avg_y = np.mean(local_pool_y)
-        avg_z = np.mean(local_pool_z)
-
-        # --- DRUHÝ, REDUNDANTNÍ FILTR ---
-        # Zastaví NaN, Inf NEBO obrovská čísla, která prošla
-        # prvním filtrem, pokud by byl v datech nějaký chaos.
-        if not (math.isfinite(avg_x) and math.isfinite(avg_y) and math.isfinite(avg_z) and
-                abs(avg_x) < OUTLIER_THRESHOLD_GAUSS and
-                abs(avg_y) < OUTLIER_THRESHOLD_GAUSS and
-                abs(avg_z) < OUTLIER_THRESHOLD_GAUSS):
-
-            print(f"Warning: Discarding corrupt DC average: Bx={avg_x}, By={avg_y}, Bz={avg_z}")
-            # Použít poslední známé dobré hodnoty, aby graf "zamrzl", ale nespadl
-            avg_x = self.dc_last_bx
-            avg_y = self.dc_last_by
-            avg_z = self.dc_last_bz
-
-            if not (math.isfinite(avg_x) and math.isfinite(avg_y) and math.isfinite(avg_z)):
-                return  # Pokud selže i toto, přeskočit update
-        # --- KONEC FILTRU ---
-
-        avg_b = math.sqrt(avg_x ** 2 + avg_y ** 2 + avg_z ** 2)
-
-        self.dc_last_bx = avg_x
-        self.dc_last_by = avg_y
-        self.dc_last_bz = avg_z
-        self.dc_last_b = avg_b
-
-        # 1. Aktualizace labelů
-        self.dc_tab.label_dc_bx_val.setText(f"{self.dc_last_bx:+.4f}")
-        self.dc_tab.label_dc_by_val.setText(f"{self.dc_last_by:+.4f}")
-        self.dc_tab.label_dc_bz_val.setText(f"{self.dc_last_bz:+.4f}")
-        self.dc_tab.label_dc_b_val.setText(f"{self.dc_last_b:+.4f}")
-
-        # 2. Přidání nových DC hodnot do grafu
-        current_time = time.time()
-
-        self.dc_plot_time.append(current_time)
-        self.dc_plot_x.append(self.dc_last_bx)
-        self.dc_plot_y.append(self.dc_last_by)
-        self.dc_plot_z.append(self.dc_last_bz)
-        self.dc_plot_b.append(self.dc_last_b)
-
-        # 3. Odeslání DC dat do logovací fronty (pokud logujeme DC)
-        if self.is_logging and self.log_mode == 'dc':
-            dc_data_point = (current_time, avg_x, avg_y, avg_z, avg_b)
-            self.log_queue.put(dc_data_point)
-
-        # 4. Aktualizace grafu
-        if len(self.dc_plot_time) < 2:
-            return
-
-        times = np.array(self.dc_plot_time)
-        times_rel = times - times[0]
-
-        dc_window_sec = self.dc_tab.dc_time_window_spinbox.value()
-        start_idx = 0
-        if times_rel.size > 0:
-            cutoff_time = times_rel[-1] - dc_window_sec
-            start_idx = np.searchsorted(times_rel, cutoff_time)
-
-        self.dc_tab.curve_dc_time_x.setData(times_rel[start_idx:], np.array(self.dc_plot_x)[start_idx:])
-        self.dc_tab.curve_dc_time_y.setData(times_rel[start_idx:], np.array(self.dc_plot_y)[start_idx:])
-        self.dc_tab.curve_dc_time_z.setData(times_rel[start_idx:], np.array(self.dc_plot_z)[start_idx:])
-        self.dc_tab.curve_dc_time_b.setData(times_rel[start_idx:], np.array(self.dc_plot_b)[start_idx:])
-
-        if times_rel.size > 0:
-            last_time = times_rel[-1]
-            start_time = max(0.0, last_time - dc_window_sec)
-            self.dc_tab.plot_dc_time.setXRange(start_time, last_time)
-
-        self.dc_tab.plot_dc_time.enableAutoRange(axis='y')
-
-    # --- Obecné funkce ---
-
-    def print_status(self):
-        """Tiskne stav do konzole."""
-        now = time.strftime("%H:%M:%S")
-        if self.connected:
-            bx_val = self.dc_last_bx
-            by_val = self.dc_last_by
-            bz_val = self.dc_last_bz
-            log_status = "Logging" if self.is_logging else "Not Logging"
-            log_info = f"({self.log_mode.upper()})" if self.is_logging else ""
-
-            status_msg = (
-                f"[{now} | Status] Connected. "
-                f"Samples/s received: {self.samples_last_sec}. "
-                f"Log: {log_status} {log_info}. "
-                f"Last DC (Gauss): Bx={bx_val:+.4f}, By={by_val:+.4f}, Bz={bz_val:+.4f}"
-            )
-            print(status_msg)
-        else:
-            print(f"[{now} | Status] Disconnected.")
-        self.samples_last_sec = 0
-
-    def on_connection_error(self, message=""):
-        """Zpracuje chybu nebo ukončení vlákna."""
-        if message:
-            self.statusBar().showMessage(f"Error: {message}", 5000)
-
-        if self.is_logging:
+    def _on_worker_disconnected(self) -> None:
+        """Guaranteed single cleanup slot after SensorWorker releases the COM port."""
+        if self.is_logging and not self._stopping_log:
             self.toggle_logging()
 
         self.ac_time_plot_timer.stop()
         self.ac_fft_plot_timer.stop()
         self.dc_plot_timer.stop()
-        self.status_print_timer.stop()
-
-        self.connect_button.setText("Connect")
-        self.com_combo.setEnabled(True)
-        self.refresh_ports_button.setEnabled(True)
-        self.log_start_button.setEnabled(False)
+        self.diag_timer.stop()
 
         self.connected = False
-        self.sensor_thread = None
+        self._disconnecting = False
+        self.sensor_worker = None
         self.ac_avg_fft_data = None
 
-        self.dc_tab.label_dc_bx_val.setText("---")
-        self.dc_tab.label_dc_by_val.setText("---")
-        self.dc_tab.label_dc_bz_val.setText("---")
-        self.dc_tab.label_dc_b_val.setText("---")
+        self.connect_button.setText("Connect")
+        self.connect_button.setEnabled(True)
+        self.com_combo.setEnabled(True)
+        self.refresh_ports_button.setEnabled(True)
+        self.sample_rate_combo.setEnabled(True)
+        self.log_start_button.setEnabled(False)
 
-    def closeEvent(self, event):
-        """Zajišťuje bezpečné ukončení vlákna a uložení nastavení."""
-        self.statusBar().showMessage("Closing application, please wait...")
-        self.save_settings()
+        self.dc_tab.reset_display()
+        self.lbl_diag_rate.setText("Rate: -- Hz")
 
+    # ------------------------------------------------------------------
+    # Data Ingestion (from SensorWorker)
+    # ------------------------------------------------------------------
+
+    def on_new_data(self, data_batch: list[tuple[int, int, float, float, float]]) -> None:
+        """Process incoming validated 3D batches from SensorWorker."""
+        if not data_batch:
+            return
+
+        self._samples_this_sec += len(data_batch)
+
+        t_list: list[float] = []
+        bx_list: list[float] = []
+        by_list: list[float] = []
+        bz_list: list[float] = []
+        b_list: list[float] = []
+        ac_log_batch: list[tuple[int, float, float, float, float]] = []
+
+        overrange_in_batch = False
+
+        for aligned_unix_us, _sensor_us, bx_t, by_t, bz_t in data_batch:
+            bx_g = bx_t * GAUSS_CONVERSION_FACTOR
+            by_g = by_t * GAUSS_CONVERSION_FACTOR
+            bz_g = bz_t * GAUSS_CONVERSION_FACTOR
+
+            if (
+                abs(bx_g) > HARD_OUTLIER_GAUSS
+                or abs(by_g) > HARD_OUTLIER_GAUSS
+                or abs(bz_g) > HARD_OUTLIER_GAUSS
+            ):
+                continue
+
+            if is_overrange_gauss(bx_g, by_g, bz_g, SENSOR_FULL_SCALE_GAUSS):
+                overrange_in_batch = True
+
+            b_g = float(np.sqrt(bx_g * bx_g + by_g * by_g + bz_g * bz_g))
+            t_sec = aligned_unix_us / 1_000_000.0
+
+            t_list.append(t_sec)
+            bx_list.append(bx_g)
+            by_list.append(by_g)
+            bz_list.append(bz_g)
+            b_list.append(b_g)
+
+            if self.is_logging and not self._stopping_log and self.log_mode == "ac":
+                ac_log_batch.append((aligned_unix_us, bx_g, by_g, bz_g, b_g))
+
+        if not t_list:
+            return
+
+        self._overrange_active = overrange_in_batch
+
+        t_arr = np.asarray(t_list, dtype=np.float64)
+        bx_arr = np.asarray(bx_list, dtype=np.float64)
+        by_arr = np.asarray(by_list, dtype=np.float64)
+        bz_arr = np.asarray(bz_list, dtype=np.float64)
+        b_arr = np.asarray(b_list, dtype=np.float64)
+
+        # 1. Push into fast NumPy ring buffer for AC/FFT
+        self.ac_buffer.append_batch(t_arr, bx_arr, by_arr, bz_arr, b_arr)
+
+        # 2. Enqueue AC binary batch if AC logging is active
+        if ac_log_batch and self.log_queue is not None:
+            self.log_queue.put(ac_log_batch)
+
+        # 3. Exact sample-count block averaging for DC (jitter-free, 50 Hz notch)
+        dc_points = self.dc_averager.push_batch(t_arr, bx_arr, by_arr, bz_arr)
+        if dc_points:
+            for pt_t, pt_x, pt_y, pt_z, pt_b in dc_points:
+                self.dc_plot_time.append(pt_t)
+                self.dc_plot_x.append(pt_x)
+                self.dc_plot_y.append(pt_y)
+                self.dc_plot_z.append(pt_z)
+                self.dc_plot_b.append(pt_b)
+
+            # Update big numeric readouts with latest DC block
+            _, last_x, last_y, last_z, last_b = dc_points[-1]
+            self.dc_tab.update_values(last_x, last_y, last_z, last_b)
+            self._dc_dirty = True
+
+            if (
+                self.is_logging
+                and not self._stopping_log
+                and self.log_mode == "dc"
+                and self.log_queue is not None
+            ):
+                self.log_queue.put(dc_points)
+
+    # ------------------------------------------------------------------
+    # Plot Updates
+    # ------------------------------------------------------------------
+
+    def on_fft_window_changed(self) -> None:
+        win_size = self.fft_window_combo.currentData()
+        if win_size is None:
+            return
+        self.ac_fft_window_size = int(win_size)
+        self.ac_fft_window = windows.hann(self.ac_fft_window_size, sym=False)
+        self.ac_avg_fft_data = None
+        if self.connected:
+            self.update_ac_fft_plot()
+
+    def _get_current_fft_x_range(self) -> tuple[float, float]:
+        idx = self.fft_x_range_combo.currentIndex()
+        if 0 <= idx < len(self._fft_x_ranges):
+            _, f_min, f_max = self._fft_x_ranges[idx]
+            return f_min, f_max
+        return 0.0, self.sample_rate_hz / 2.0
+
+    def on_fft_x_range_changed(self) -> None:
+        f_min, f_max = self._get_current_fft_x_range()
+        self.ac_tab.set_fft_x_range(f_min, f_max)
+
+    def on_ac_fft_source_changed(self) -> None:
+        self.ac_avg_fft_data = None
+        if self.connected:
+            self.update_ac_fft_plot()
+
+    def update_ac_time_plot(self) -> None:
+        if len(self.ac_buffer) < 2:
+            return
+        plot_samples = int(AC_TIME_PLOT_SEC * self.sample_rate_hz)
+        t, bx, by, bz, btot = self.ac_buffer.get_last(plot_samples)
+        self.ac_tab.update_time_plot(
+            t, bx, by, bz, btot, AC_TIME_PLOT_SEC, float(self.sample_rate_hz)
+        )
+
+    def update_ac_fft_plot(self) -> None:
+        source = self.ac_tab.ac_fft_source_combo.currentText()
+        have = len(self.ac_buffer)
+        need = self.ac_fft_window_size
+
+        if have < need:
+            self.ac_tab.show_fft_buffering(source, have, need)
+            return
+
+        y_data = self.ac_buffer.get_last_channel(source, need)
+        if not np.all(np.isfinite(y_data)):
+            return
+
+        freqs, amps = compute_fft_amplitude(
+            y_data, float(self.sample_rate_hz), window=self.ac_fft_window
+        )
+        if len(freqs) == 0:
+            return
+
+        if self.ac_avg_fft_data is None or len(self.ac_avg_fft_data) != len(amps):
+            self.ac_avg_fft_data = amps
+        else:
+            blended = (
+                self.ac_avg_fft_data * (1.0 - AC_FFT_SMOOTHING_FACTOR)
+                + amps * AC_FFT_SMOOTHING_FACTOR
+            )
+            if np.all(np.isfinite(blended)):
+                self.ac_avg_fft_data = blended
+            else:
+                self.ac_avg_fft_data = amps
+
+        self.ac_tab.update_fft_plot(
+            freqs=freqs,
+            amplitudes=self.ac_avg_fft_data,
+            source=source,
+            window_size=need,
+            sample_rate_hz=float(self.sample_rate_hz),
+            x_range=self._get_current_fft_x_range(),
+            is_light=self.radio_light.isChecked(),
+        )
+
+    def update_dc_buffer_window(self, value: int | None = None) -> None:
+        if value is None:
+            value = self.dc_tab.dc_time_window_spinbox.value()
+        new_maxlen = int(value * self.dc_averager.effective_rate_hz) + 10
+        self.dc_plot_time = deque(self.dc_plot_time, maxlen=new_maxlen)
+        self.dc_plot_x = deque(self.dc_plot_x, maxlen=new_maxlen)
+        self.dc_plot_y = deque(self.dc_plot_y, maxlen=new_maxlen)
+        self.dc_plot_z = deque(self.dc_plot_z, maxlen=new_maxlen)
+        self.dc_plot_b = deque(self.dc_plot_b, maxlen=new_maxlen)
+        self._dc_dirty = True
+        self.refresh_dc_plot()
+
+    def refresh_dc_plot(self) -> None:
+        if not self._dc_dirty or len(self.dc_plot_time) < 2:
+            return
+        self._dc_dirty = False
+        window_sec = self.dc_tab.dc_time_window_spinbox.value()
+        self.dc_tab.update_plot(
+            t=np.asarray(self.dc_plot_time, dtype=np.float64),
+            bx=np.asarray(self.dc_plot_x, dtype=np.float64),
+            by=np.asarray(self.dc_plot_y, dtype=np.float64),
+            bz=np.asarray(self.dc_plot_z, dtype=np.float64),
+            btot=np.asarray(self.dc_plot_b, dtype=np.float64),
+            window_sec=window_sec,
+            dc_rate_hz=self.dc_averager.effective_rate_hz,
+        )
+
+    # ------------------------------------------------------------------
+    # Diagnostics Bar
+    # ------------------------------------------------------------------
+
+    def update_diagnostics_bar(self) -> None:
+        rate_actual = self._samples_this_sec
+        self._samples_this_sec = 0
+        self._refresh_diag_labels(rate_actual)
+
+    def _refresh_diag_labels(self, actual_hz: int) -> None:
+        base_style = "padding: 0 8px; border-left: 1px solid #666;"
+        warn_style = "padding: 0 8px; border-left: 1px solid #666; color: #ffffff; background-color: #d9534f; font-weight: bold;"
+
+        if self.connected:
+            self.lbl_diag_rate.setText(f"Rate: {actual_hz} / {self.sample_rate_hz} Hz")
+        else:
+            self.lbl_diag_rate.setText("Rate: -- Hz")
+
+        drops = self._link_stats.get("dropped_samples", 0)
+        self.lbl_diag_drops.setText(f"Dropped: {drops}")
+        self.lbl_diag_drops.setStyleSheet(warn_style if drops > 0 else base_style)
+
+        crc = self._link_stats.get("checksum_errors", 0)
+        self.lbl_diag_crc.setText(f"CRC Err: {crc}")
+        self.lbl_diag_crc.setStyleSheet(warn_style if crc > 0 else base_style)
+
+        if self._overrange_active:
+            self.lbl_diag_range.setText(f"OVERRANGE (>±{SENSOR_FULL_SCALE_GAUSS:.1f} G)")
+            self.lbl_diag_range.setStyleSheet(warn_style)
+        else:
+            self.lbl_diag_range.setText("Range: OK")
+            self.lbl_diag_range.setStyleSheet(base_style)
+
+        if not self._hw_error_text:
+            self.lbl_diag_hw.setText("HW: OK")
+            self.lbl_diag_hw.setStyleSheet(base_style)
+
+    # ------------------------------------------------------------------
+    # Data Logging & Offline Viewer
+    # ------------------------------------------------------------------
+
+    def browse_log_file(self) -> None:
+        if self.log_mode_ac.isChecked():
+            suffix = ".bin"
+            file_filter = "Binary Data (*.bin);;All Files (*)"
+        else:
+            suffix = ".csv"
+            file_filter = "CSV Data (*.csv);;All Files (*)"
+
+        os.makedirs(self.log_directory, exist_ok=True)
+        default_path = os.path.join(self.log_directory, self.log_file_edit.text() + suffix)
+
+        filepath, _ = QFileDialog.getSaveFileName(
+            self, "Select Log Folder & Base Name", default_path, file_filter
+        )
+        if filepath:
+            chosen_dir, chosen_name = os.path.split(filepath)
+            self.log_directory = os.path.abspath(chosen_dir)
+            base_name = os.path.splitext(chosen_name)[0]
+            self.log_file_edit.setText(base_name)
+            self.log_file_edit.setToolTip(f"Target folder: {self.log_directory}")
+
+    def toggle_logging(self) -> None:
+        if self._stopping_log:
+            return
+
+        if not self.is_logging:
+            base_name = self.log_file_edit.text().strip()
+            if not base_name:
+                self.statusBar().showMessage("Error: Log base name cannot be empty.", 5000)
+                return
+
+            if self.log_mode_ac.isChecked():
+                self.log_mode = "ac"
+                ext = ".bin"
+            else:
+                self.log_mode = "dc"
+                ext = ".csv"
+
+            target_path = build_session_filepath(
+                directory=self.log_directory,
+                base_name=base_name,
+                extension=ext,
+                add_timestamp=self.chk_log_timestamp.isChecked(),
+            )
+
+            self.log_queue = Queue()
+            self.log_thread = DataLoggerThread(
+                data_queue=self.log_queue,
+                filepath=target_path,
+                mode=self.log_mode,
+                sample_rate_hz=float(self.sample_rate_hz),
+                dc_rate_hz=self.dc_averager.effective_rate_hz,
+                port=self._current_port,
+                device_info=self._device_info_text,
+                parent=self,
+            )
+            self.log_thread.loggingError.connect(
+                lambda msg: self.statusBar().showMessage(f"Log Error: {msg}", 8000)
+            )
+            self.log_thread.loggingStats.connect(self._on_logging_stats)
+            self.log_thread.sessionStarted.connect(
+                lambda p: self.statusBar().showMessage(f"Logging to: {p}", 6000)
+            )
+            self.log_thread.finished.connect(self.on_logging_finished)
+
+            self.is_logging = True
+            self._stopping_log = False
+            self.log_thread.start()
+
+            self.log_start_button.setText("Stop Logging")
+            self.log_start_button.setStyleSheet("background-color: #d9534f; color: white; font-weight: bold;")
+            self.log_file_edit.setEnabled(False)
+            self.log_browse_button.setEnabled(False)
+            self.chk_log_timestamp.setEnabled(False)
+            self.log_mode_ac.setEnabled(False)
+            self.log_mode_dc.setEnabled(False)
+            self.lbl_diag_log.setText(f"Log: REC ({self.log_mode.upper()})")
+        else:
+            self._stopping_log = True
+            self.log_start_button.setEnabled(False)
+            self.log_start_button.setText("Flushing...")
+            if self.log_thread is not None:
+                self.log_thread.stop()
+
+    def _on_logging_stats(self, total_samples: int, segments: int) -> None:
         if self.is_logging:
-            self.log_thread.stop()
-            self.log_thread.wait(1000)
+            self.lbl_diag_log.setText(f"Log: {total_samples:,} smp (#{segments})")
 
-        if self.sensor_thread:
-            self.sensor_thread.stop()
-            self.sensor_thread.wait(2000)
-        event.accept()
+    def on_logging_finished(self) -> None:
+        self.is_logging = False
+        self._stopping_log = False
+        self.log_thread = None
+        self.log_queue = None
 
-    # --- Kontextové menu pro styl (Vráceno z vaší verze) ---
+        self.log_start_button.setText("Start Logging")
+        self.log_start_button.setStyleSheet("")
+        self.log_start_button.setEnabled(self.connected)
+        self.log_file_edit.setEnabled(True)
+        self.log_browse_button.setEnabled(True)
+        self.chk_log_timestamp.setEnabled(True)
+        self.log_mode_ac.setEnabled(True)
+        self.log_mode_dc.setEnabled(True)
+        self.lbl_diag_log.setText("Log: Idle")
+        self.statusBar().showMessage("Logging stopped and flushed safely.", 5000)
 
-    def show_style_context_menu(self, position):
-        """Zobrazí kontextové menu pro výběr stylu."""
+    def open_log_viewer(self) -> None:
+        if self._log_viewer is None:
+            self._log_viewer = LogViewerWindow(parent=None)
+        self._log_viewer.show()
+        self._log_viewer.raise_()
+        self._log_viewer.activateWindow()
+
+    # ------------------------------------------------------------------
+    # Stylesheets & Window Shutdown
+    # ------------------------------------------------------------------
+
+    def show_style_context_menu(self, position) -> None:
         context_menu = QMenu(self)
 
         default_action = context_menu.addAction("Default (Fusion)")
@@ -824,49 +955,62 @@ class MainWindow(QMainWindow):
         context_menu.addSeparator()
 
         design_dir = resource_path("design")
-        if os.path.exists(design_dir) and os.path.isdir(design_dir):
-            for filename in os.listdir(design_dir):
-                if filename.lower().endswith(".css"):
-                    style_name = os.path.splitext(filename)[0].replace("_", " ").capitalize()
-                    full_path = os.path.join(design_dir, filename)
-                    action = context_menu.addAction(style_name)
-                    action.triggered.connect(lambda checked, path=full_path: self.load_stylesheet(path))
+        if os.path.isdir(design_dir):
+            css_files = [f for f in os.listdir(design_dir) if f.lower().endswith(".css")]
+            for filename in sorted(css_files):
+                style_name = os.path.splitext(filename)[0].replace("_", " ").capitalize()
+                full_path = os.path.join(design_dir, filename)
+                action = context_menu.addAction(style_name)
+                action.triggered.connect(lambda checked, path=full_path: self.load_stylesheet(path))
+            if not css_files:
+                empty_act = context_menu.addAction("(no .css files in 'design')")
+                empty_act.setEnabled(False)
         else:
             no_css_action = context_menu.addAction("('design' folder not found)")
             no_css_action.setEnabled(False)
 
         context_menu.exec(self.mapToGlobal(position))
 
-    def load_custom_style_file(self):
-        """Otevře dialog pro výběr .css souboru."""
+    def load_custom_style_file(self) -> None:
         filepath, _ = QFileDialog.getOpenFileName(
-            self,
-            "Load Stylesheet",
-            "",
-            "Stylesheet Files (*.css);;All Files (*.*)"
+            self, "Load Stylesheet", "", "Stylesheet Files (*.css *.qss);;All Files (*.*)"
         )
         if filepath:
             self.load_stylesheet(filepath)
 
-    def load_stylesheet(self, file_path):
-        """Načte a aplikuje CSS soubor nebo resetuje styl."""
+    def load_stylesheet(self, file_path: str) -> None:
         if not file_path:
             self.setStyleSheet("")
             self.current_stylesheet_path = ""
-            print("Style reset to default (Fusion).")
         else:
             css_file = QFile(file_path)
             if not css_file.open(QFile.OpenModeFlag.ReadOnly | QFile.OpenModeFlag.Text):
                 self.statusBar().showMessage(f"Error: Cannot open style file {file_path}", 5000)
                 return
-
             stream = QTextStream(css_file)
-            stylesheet_content = stream.readAll()
+            self.setStyleSheet(stream.readAll())
             css_file.close()
-
-            self.setStyleSheet(stylesheet_content)
             self.current_stylesheet_path = file_path
-            print(f"Applied style from {file_path}")
-
         self.save_settings()
 
+    def closeEvent(self, event) -> None:
+        self.statusBar().showMessage("Closing application, please wait...")
+        self.save_settings()
+
+        self.ac_time_plot_timer.stop()
+        self.ac_fft_plot_timer.stop()
+        self.dc_plot_timer.stop()
+        self.diag_timer.stop()
+
+        if self.log_thread is not None and self.log_thread.isRunning():
+            self.log_thread.stop()
+            self.log_thread.wait(3000)
+
+        if self.sensor_worker is not None and self.sensor_worker.isRunning():
+            self.sensor_worker.stop()
+            self.sensor_worker.wait(2500)
+
+        if self._log_viewer is not None:
+            self._log_viewer.close()
+
+        event.accept()
