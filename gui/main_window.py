@@ -53,6 +53,7 @@ from config import (
     VIRTUAL_PORT_ID,
     VIRTUAL_PORT_LABEL,
     get_ac_buffer_size,
+    get_default_data_dir,
     resource_path,
 )
 from core.data_logger import DataLoggerThread, build_session_filepath
@@ -108,7 +109,7 @@ class MainWindow(QMainWindow):
         self.is_logging = False
         self._stopping_log = False
         self.log_mode = "dc"
-        self.log_directory = os.path.abspath(DEFAULT_DATA_DIR)
+        self.log_directory = get_default_data_dir()
         self._last_meta_path: str | None = None
 
         # --- Appearance & Unit State ---
@@ -311,7 +312,7 @@ class MainWindow(QMainWindow):
             self.lbl_diag_hw,
             self.lbl_diag_log,
         ):
-            lbl.setStyleSheet("padding: 0 8px; border-left: 1px solid #666;")
+            lbl.setContentsMargins(8, 0, 8, 0)
             sb.addPermanentWidget(lbl)
 
     # ------------------------------------------------------------------
@@ -604,7 +605,7 @@ class MainWindow(QMainWindow):
         self._hw_error_text = f"Dev {device_idx}: {summary}"
         self.lbl_diag_hw.setText(f"HW ERR: {summary}")
         self.lbl_diag_hw.setStyleSheet(
-            "padding: 0 8px; border-left: 1px solid #666; color: #ffffff; background-color: #c9302c; font-weight: bold;"
+            "padding: 0 6px; border-radius: 3px; color: #ffffff; background-color: #c9302c; font-weight: bold;"
         )
         self.statusBar().showMessage(f"TDS Hardware Error (port {device_idx}): {summary}", 8000)
 
@@ -838,8 +839,8 @@ class MainWindow(QMainWindow):
         self._refresh_diag_labels(rate_actual)
 
     def _refresh_diag_labels(self, actual_hz: int) -> None:
-        base_style = "padding: 0 8px; border-left: 1px solid #666;"
-        warn_style = "padding: 0 8px; border-left: 1px solid #666; color: #ffffff; background-color: #d9534f; font-weight: bold;"
+        base_style = ""
+        warn_style = "padding: 0 6px; border-radius: 3px; color: #ffffff; background-color: #d9534f; font-weight: bold;"
 
         if self.connected:
             self.lbl_diag_rate.setText(f"Rate: {actual_hz} / {self.sample_rate_hz} Hz")

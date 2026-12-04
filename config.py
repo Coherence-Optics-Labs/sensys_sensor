@@ -84,3 +84,15 @@ def resource_path(relative_path: str) -> str:
     except AttributeError:
         base_path = os.path.dirname(os.path.abspath(__file__))
     return os.path.join(base_path, relative_path)
+
+
+def get_default_data_dir() -> str:
+    """Return default writable directory for log files (safe even if .exe is in Program Files)."""
+    local_dir = os.path.abspath(DEFAULT_DATA_DIR)
+    try:
+        parent = os.path.dirname(local_dir) or "."
+        if os.access(parent, os.W_OK):
+            return local_dir
+    except OSError:
+        pass
+    return os.path.join(os.path.expanduser("~"), "Documents", "SensysAnalyzer_Data")
