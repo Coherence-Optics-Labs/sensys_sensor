@@ -31,10 +31,12 @@ from core.signal_processing import (
     RingBuffer3D,
     compute_fft_amplitude,
     compute_welch_asd,
+    find_top_peaks,
     is_overrange_gauss,
 )
 from core.virtual_sensor import VirtualSensysSerial
 from gui.main_window import MainWindow
+from gui.themes import APP_THEME_DARK, APP_THEME_LIGHT, APP_THEME_SYSTEM
 from tools.data_processor import LogViewerWindow, load_log_file
 
 _APP = QApplication.instance() or QApplication([])
@@ -204,6 +206,17 @@ class TestSignalProcessing(unittest.TestCase):
         self.assertTrue(is_overrange_gauss(1.05, 0.1, 0.2))
         self.assertFalse(is_overrange_gauss(0.5, -0.8, 0.99))
 
+    def test_find_top_peaks_orders_dominant_frequencies(self) -> None:
+        fs = 250.0
+        n = 1024
+        t = np.arange(n) / fs
+        sig = 0.008 * np.sin(2.0 * np.pi * 50.0 * t) + 0.003 * np.sin(2.0 * np.pi * 17.0 * t)
+        freqs, amps = compute_fft_amplitude(sig, fs)
+        peaks = find_top_peaks(freqs, amps, top_k=2)
+        self.assertEqual(len(peaks), 2)
+        self.assertAlmostEqual(peaks[0][0], 50.0, delta=0.5)
+        self.assertAlmostEqual(peaks[1][0], 17.0, delta=0.5)
+
 
 class TestLoggerAndLoader(unittest.TestCase):
     def test_ac_logger_drains_queue_rotates_and_reloads(self) -> None:
@@ -288,7 +301,24 @@ class TestEndToEndGuiAndWorker(unittest.TestCase):
                 win.chk_auto_connect.setChecked(False)
                 win.log_directory = tmpdir
                 win.log_file_edit.setText("e2e_run")
+                win.log_notes_edit.setText("Test measurement near bench")
                 win.chk_log_timestamp.setChecked(False)
+
+                # Verify 3 tabs including embedded Log Viewer (renamed without '(Offline)')
+                self.assertEqual(win.tabs.count(), 3)
+                self.assertEqual(win.tabs.tabText(2), "Log Viewer")
+
+                # Verify UI theme switching works cleanly (independent of graph theme)
+                win.set_app_theme(APP_THEME_DARK, save=False)
+                win.set_app_theme(APP_THEME_LIGHT, save=False)
+                win.set_app_theme(APP_THEME_SYSTEM, save=False)
+
+                # Verify unit switching (Gauss, mG, µG, µT, nT)
+                for key, expected_sym in (("mG", "mG"), ("uG", "µG"), ("uT", "µT"), ("nT", "nT")):
+                    idx = win.unit_combo.findData(key)
+                    self.assertNotEqual(idx, -1)
+                    win.unit_combo.setCurrentIndex(idx)
+                    self.assertIn(expected_sym, win.dc_tab.lbl_hdr_bx.text())
 
                 # Verify VIRTUAL port is present and select it
                 virt_idx = win.com_combo.findData(VIRTUAL_PORT_ID)
@@ -318,10 +348,11 @@ class TestEndToEndGuiAndWorker(unittest.TestCase):
                 self.assertGreaterEqual(len(win.ac_buffer), 512)
                 self.assertNotEqual(win.dc_tab.label_dc_bx_val.text(), "---")
 
-                # Trigger FFT update and check spectrum computed
+                # Trigger FFT update and check spectrum + peaks computed
                 win.update_ac_fft_plot()
                 self.assertIsNotNone(win.ac_avg_fft_data)
                 self.assertGreater(len(win.ac_avg_fft_data), 100)
+                self.assertIn("Hz", win.ac_tab.lbl_fft_peaks.text())
 
                 # Stop logging and disconnect cleanly
                 win.toggle_logging()
@@ -333,13 +364,26 @@ class TestEndToEndGuiAndWorker(unittest.TestCase):
                 self.assertFalse(win.connected)
                 self.assertIsNone(win.sensor_worker)
 
-                # Verify logged binary file loads in offline LogViewerWindow
+                # Verify embedded Log Viewer tab loads last recording, notes, and both time axis modes
+                self.assertTrue(win.log_viewer_tab.btn_load_last.isEnabled())
+                win.log_viewer_tab._load_last_recording()
+                self.assertIsNotNone(win.log_viewer_tab._data)
+                self.assertGreater(len(win.log_viewer_tab._data["Bx"]), 100)
+                self.assertAlmostEqual(win.log_viewer_tab._data["sample_rate"], 500.0)
+                self.assertIn("Test measurement near bench", win.log_viewer_tab.notes_label.text())
+
+                # Switch between Real Time (Clock) and Elapsed (s) axes
+                win.log_viewer_tab.combo_time_axis.setCurrentIndex(0)
+                self.assertTrue(win.log_viewer_tab._using_real_time_axis)
+                win.log_viewer_tab.combo_time_axis.setCurrentIndex(1)
+                self.assertFalse(win.log_viewer_tab._using_real_time_axis)
+
+                # Standalone wrapper still works too
                 meta_file = os.path.join(tmpdir, "e2e_run_meta.json")
                 self.assertTrue(os.path.exists(meta_file))
                 viewer = LogViewerWindow(initial_filepath=meta_file)
                 self.assertIsNotNone(viewer._data)
-                self.assertGreater(len(viewer._data["Bx"]), 100)
-                self.assertAlmostEqual(viewer._data["sample_rate"], 500.0)
+                self.assertEqual(viewer._data["metadata"].get("notes"), "Test measurement near bench")
             finally:
                 if viewer is not None:
                     viewer.close()

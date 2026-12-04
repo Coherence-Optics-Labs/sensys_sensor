@@ -9,7 +9,7 @@ from queue import Queue
 import numpy as np
 import serial.tools.list_ports
 from PyQt6.QtCore import QFile, QSettings, Qt, QTextStream, QTimer
-from PyQt6.QtGui import QIcon
+from PyQt6.QtGui import QActionGroup, QIcon
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -40,9 +40,11 @@ from config import (
     DEFAULT_DATA_DIR,
     DEFAULT_FFT_WINDOW_SIZE,
     DEFAULT_SAMPLE_RATE_HZ,
+    DEFAULT_UNIT_KEY,
     FFT_WINDOW_SIZES,
     GAUSS_CONVERSION_FACTOR,
     HARD_OUTLIER_GAUSS,
+    MAGNETIC_UNITS,
     SAMPLE_RATE_BAUD_MAP,
     SENSOR_FULL_SCALE_GAUSS,
     SETTINGS_APP,
@@ -63,7 +65,13 @@ from core.signal_processing import (
 )
 from gui.tab_ac_analyzer import AcAnalyzerTab
 from gui.tab_dc_monitor import DcMonitorTab
-from tools.data_processor import LogViewerWindow
+from gui.themes import (
+    APP_THEME_DARK,
+    APP_THEME_LIGHT,
+    APP_THEME_SYSTEM,
+    apply_app_theme,
+)
+from tools.data_processor import LogViewerWidget
 
 
 class MainWindow(QMainWindow):
@@ -75,7 +83,7 @@ class MainWindow(QMainWindow):
         icon_path = resource_path(os.path.join("img", "icon.ico"))
         if os.path.exists(icon_path):
             self.setWindowIcon(QIcon(icon_path))
-        self.resize(1180, 860)
+        self.resize(1220, 880)
 
         # --- Connection & Worker State ---
         self.sensor_worker: SensorWorker | None = None
@@ -101,10 +109,12 @@ class MainWindow(QMainWindow):
         self._stopping_log = False
         self.log_mode = "dc"
         self.log_directory = os.path.abspath(DEFAULT_DATA_DIR)
-        self._log_viewer: LogViewerWindow | None = None
+        self._last_meta_path: str | None = None
 
-        # --- Stylesheet State ---
+        # --- Appearance & Unit State ---
+        self.app_theme_mode = APP_THEME_SYSTEM
         self.current_stylesheet_path = ""
+        self.display_unit_key = DEFAULT_UNIT_KEY
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self.show_style_context_menu)
 
@@ -147,7 +157,7 @@ class MainWindow(QMainWindow):
         self.populate_com_ports()
         self._rebuild_rate_dependent_ui()
         self.load_settings()
-        self.apply_theme()
+        self.apply_graph_theme()
 
         if self.chk_auto_connect.isChecked():
             QTimer.singleShot(150, self.toggle_connection)
@@ -205,8 +215,14 @@ class MainWindow(QMainWindow):
         theme_layout.addWidget(self.radio_dark)
         theme_layout.addWidget(self.radio_light)
         theme_layout.addStretch()
-        self.radio_dark.toggled.connect(self.apply_theme)
+        self.radio_dark.toggled.connect(self.apply_graph_theme)
         display_layout.addRow("Graph Theme:", theme_layout)
+
+        self.unit_combo = QComboBox()
+        for key, (symbol, _, _) in MAGNETIC_UNITS.items():
+            self.unit_combo.addItem(symbol, userData=key)
+        self.unit_combo.currentIndexChanged.connect(self.on_unit_changed)
+        display_layout.addRow("Units:", self.unit_combo)
 
         self.fft_window_combo = QComboBox()
         self.fft_window_combo.currentIndexChanged.connect(self.on_fft_window_changed)
@@ -220,7 +236,7 @@ class MainWindow(QMainWindow):
         top_control_layout.addWidget(display_group)
 
         # --- Data Logging ---
-        logging_group = QGroupBox("Data Logging & Analysis")
+        logging_group = QGroupBox("Data Logging")
         logging_layout = QFormLayout()
 
         file_layout = QHBoxLayout()
@@ -232,27 +248,25 @@ class MainWindow(QMainWindow):
         file_layout.addWidget(self.log_browse_button)
         logging_layout.addRow("Base Name:", file_layout)
 
+        self.log_notes_edit = QLineEdit()
+        self.log_notes_edit.setPlaceholderText("Optional note saved in _meta.json...")
+        logging_layout.addRow("Notes:", self.log_notes_edit)
+
         self.chk_log_timestamp = QCheckBox("Append timestamp (prevent overwrite)")
         self.chk_log_timestamp.setChecked(True)
         logging_layout.addRow("", self.chk_log_timestamp)
 
-        mode_layout = QHBoxLayout()
+        mode_btn_layout = QHBoxLayout()
         self.log_mode_dc = QRadioButton("DC (10 Hz, .csv)")
         self.log_mode_ac = QRadioButton(f"AC ({self.sample_rate_hz} Hz, .bin)")
         self.log_mode_dc.setChecked(True)
-        mode_layout.addWidget(self.log_mode_dc)
-        mode_layout.addWidget(self.log_mode_ac)
-        logging_layout.addRow("Mode:", mode_layout)
-
-        log_btn_layout = QHBoxLayout()
         self.log_start_button = QPushButton("Start Logging")
         self.log_start_button.clicked.connect(self.toggle_logging)
         self.log_start_button.setEnabled(False)
-        self.btn_open_viewer = QPushButton("Open Log Viewer...")
-        self.btn_open_viewer.clicked.connect(self.open_log_viewer)
-        log_btn_layout.addWidget(self.log_start_button)
-        log_btn_layout.addWidget(self.btn_open_viewer)
-        logging_layout.addRow(log_btn_layout)
+        mode_btn_layout.addWidget(self.log_mode_dc)
+        mode_btn_layout.addWidget(self.log_mode_ac)
+        mode_btn_layout.addWidget(self.log_start_button)
+        logging_layout.addRow("Mode:", mode_btn_layout)
 
         logging_group.setLayout(logging_layout)
         top_control_layout.addWidget(logging_group)
@@ -260,23 +274,26 @@ class MainWindow(QMainWindow):
         top_control_layout.addStretch()
         main_layout.addLayout(top_control_layout)
 
-        # --- Tabs ---
+        # --- Tabs (AC, DC, Offline Log Viewer) ---
         self.tabs = QTabWidget()
         self.ac_tab = AcAnalyzerTab()
         self.dc_tab = DcMonitorTab()
+        self.log_viewer_tab = LogViewerWidget()
 
         self.tabs.addTab(self.ac_tab, f"AC Analyzer ({self.sample_rate_hz} Hz)")
         self.tabs.addTab(self.dc_tab, f"DC Monitor ({DC_TARGET_RATE_HZ:.0f} Hz)")
+        self.tabs.addTab(self.log_viewer_tab, "Log Viewer")
 
         self.ac_tab.ac_fft_source_combo.currentTextChanged.connect(self.on_ac_fft_source_changed)
         self.dc_tab.dc_time_window_spinbox.valueChanged.connect(self.update_dc_buffer_window)
 
         main_layout.addWidget(self.tabs)
         self.setCentralWidget(main_widget)
-        self.statusBar().showMessage("Ready. Select a COM port or VIRTUAL test sensor and click Connect.")
+        self.statusBar().showMessage(
+            "Ready. Right-click window for UI theme (System / Dark / Light / CSS)."
+        )
 
     def _init_status_diagnostics(self) -> None:
-        """Add permanent diagnostic readouts to the bottom status bar."""
         sb = self.statusBar()
 
         self.lbl_diag_rate = QLabel("Rate: -- Hz")
@@ -298,27 +315,23 @@ class MainWindow(QMainWindow):
             sb.addPermanentWidget(lbl)
 
     # ------------------------------------------------------------------
-    # Dynamic Sample-Rate Configuration
+    # Dynamic Sample-Rate & Unit Configuration
     # ------------------------------------------------------------------
 
     def _rebuild_rate_dependent_ui(self) -> None:
-        """Synchronize AC buffer, DC averager, FFT resolution labels, X-ranges, and tab titles."""
         fs = float(self.sample_rate_hz)
         nyquist = fs / 2.0
 
-        # Resize AC buffer safely so even 4096 FFT always fits
         self.ac_buffer = RingBuffer3D(get_ac_buffer_size(fs))
         self.ac_avg_fft_data = None
         self.dc_averager = DcBlockAverager(fs, DC_TARGET_RATE_HZ)
         self.update_dc_buffer_window()
 
-        # Update labels
         self.tabs.setTabText(0, f"AC Analyzer ({self.sample_rate_hz} Hz)")
         self.tabs.setTabText(1, f"DC Monitor ({self.dc_averager.effective_rate_hz:.0f} Hz)")
         self.log_mode_dc.setText(f"DC ({self.dc_averager.effective_rate_hz:.0f} Hz, .csv)")
         self.log_mode_ac.setText(f"AC ({self.sample_rate_hz} Hz, .bin)")
 
-        # Rebuild FFT window combo with true resolution for current sample rate
         prev_win = self.ac_fft_window_size
         self.fft_window_combo.blockSignals(True)
         self.fft_window_combo.clear()
@@ -332,7 +345,6 @@ class MainWindow(QMainWindow):
         self.fft_window_combo.blockSignals(False)
         self.on_fft_window_changed()
 
-        # Rebuild FFT X-axis zoom presets based on Nyquist
         prev_range_idx = max(0, self.fft_x_range_combo.currentIndex())
         ranges: list[tuple[str, float, float]] = [
             (f"Full (0–{nyquist:.0f} Hz)", 0.0, nyquist),
@@ -361,6 +373,19 @@ class MainWindow(QMainWindow):
         self.sample_rate_hz = int(rate)
         self._rebuild_rate_dependent_ui()
 
+    def on_unit_changed(self) -> None:
+        unit_key = self.unit_combo.currentData()
+        if not unit_key or unit_key not in MAGNETIC_UNITS:
+            return
+        self.display_unit_key = str(unit_key)
+        self.ac_tab.set_unit(self.display_unit_key)
+        self.dc_tab.set_unit(self.display_unit_key)
+        self.log_viewer_tab.set_unit(self.display_unit_key)
+        self._dc_dirty = True
+        self.update_ac_time_plot()
+        self.update_ac_fft_plot()
+        self.refresh_dc_plot()
+
     # ------------------------------------------------------------------
     # Ports & Settings
     # ------------------------------------------------------------------
@@ -368,8 +393,6 @@ class MainWindow(QMainWindow):
     def populate_com_ports(self) -> None:
         prev_port_id = self.com_combo.currentData()
         self.com_combo.clear()
-
-        # Always offer the built-in virtual FGM3D/100 test sensor
         self.com_combo.addItem(VIRTUAL_PORT_LABEL, userData=VIRTUAL_PORT_ID)
 
         for port in sorted(serial.tools.list_ports.comports(), key=lambda p: p.device):
@@ -377,7 +400,6 @@ class MainWindow(QMainWindow):
             label = f"{port.device} — {desc}"
             self.com_combo.addItem(label, userData=port.device)
 
-        # Restore previous selection if still available
         if prev_port_id:
             idx = self.com_combo.findData(prev_port_id)
             if idx != -1:
@@ -398,17 +420,24 @@ class MainWindow(QMainWindow):
 
         self.chk_auto_connect.setChecked(settings.value("auto_connect", False, type=bool))
 
-        theme = settings.value("theme", "dark")
-        if theme == "light":
+        graph_theme = settings.value("theme", "dark")
+        if graph_theme == "light":
             self.radio_light.setChecked(True)
         else:
             self.radio_dark.setChecked(True)
+
+        saved_unit = settings.value("display_unit", DEFAULT_UNIT_KEY)
+        unit_idx = self.unit_combo.findData(saved_unit)
+        if unit_idx != -1:
+            self.unit_combo.setCurrentIndex(unit_idx)
+        self.on_unit_changed()
 
         dc_window = settings.value("dc_time_window", DC_DEFAULT_TIME_WINDOW_SEC, type=int)
         self.dc_tab.dc_time_window_spinbox.setValue(dc_window)
         self.update_dc_buffer_window(dc_window)
 
         self.log_file_edit.setText(settings.value("log_file", "sensys_data"))
+        self.log_notes_edit.setText(settings.value("log_notes", ""))
         saved_dir = settings.value("log_directory", os.path.abspath(DEFAULT_DATA_DIR))
         if saved_dir:
             self.log_directory = str(saved_dir)
@@ -430,9 +459,13 @@ class MainWindow(QMainWindow):
         if 0 <= fft_range_idx < self.fft_x_range_combo.count():
             self.fft_x_range_combo.setCurrentIndex(fft_range_idx)
 
+        # App UI theme (System / Dark / Light) or custom CSS
+        saved_app_theme = settings.value("app_theme", APP_THEME_SYSTEM)
+        self.set_app_theme(str(saved_app_theme), save=False)
+
         stylesheet_path = settings.value("stylesheet_path", "")
         if stylesheet_path and os.path.exists(stylesheet_path):
-            self.load_stylesheet(stylesheet_path)
+            self.load_stylesheet(stylesheet_path, save=False)
 
     def save_settings(self) -> None:
         settings = QSettings(SETTINGS_ORG, SETTINGS_APP)
@@ -440,19 +473,35 @@ class MainWindow(QMainWindow):
         settings.setValue("sample_rate_hz", self.sample_rate_hz)
         settings.setValue("auto_connect", self.chk_auto_connect.isChecked())
         settings.setValue("theme", "light" if self.radio_light.isChecked() else "dark")
+        settings.setValue("app_theme", self.app_theme_mode)
+        settings.setValue("display_unit", self.display_unit_key)
         settings.setValue("stylesheet_path", self.current_stylesheet_path)
         settings.setValue("dc_time_window", self.dc_tab.dc_time_window_spinbox.value())
         settings.setValue("log_file", self.log_file_edit.text())
+        settings.setValue("log_notes", self.log_notes_edit.text())
         settings.setValue("log_directory", self.log_directory)
         settings.setValue("log_add_timestamp", self.chk_log_timestamp.isChecked())
         settings.setValue("log_mode", "ac" if self.log_mode_ac.isChecked() else "dc")
         settings.setValue("fft_window_size", self.ac_fft_window_size)
         settings.setValue("fft_x_range_index", self.fft_x_range_combo.currentIndex())
 
-    def apply_theme(self, *args) -> None:
+    def apply_graph_theme(self, *args) -> None:
+        """Apply Dark / Light background palette independently to all graphs."""
         is_light = self.radio_light.isChecked()
         self.ac_tab.set_theme(is_light)
         self.dc_tab.set_theme(is_light)
+        self.log_viewer_tab.set_theme(is_light)
+
+    def set_app_theme(self, mode: str, save: bool = True) -> None:
+        """Apply Fusion UI theme (system / dark / light) to the whole window."""
+        if mode not in (APP_THEME_SYSTEM, APP_THEME_DARK, APP_THEME_LIGHT):
+            mode = APP_THEME_SYSTEM
+        self.app_theme_mode = mode
+        self.current_stylesheet_path = ""
+        self.setStyleSheet("")
+        apply_app_theme(mode)
+        if save:
+            self.save_settings()
 
     # ------------------------------------------------------------------
     # Connection Lifecycle
@@ -500,7 +549,6 @@ class MainWindow(QMainWindow):
             self.sample_rate_combo.setEnabled(False)
             self.log_start_button.setEnabled(True)
         else:
-            # Stop logging cleanly first
             if self.is_logging and not self._stopping_log:
                 self.toggle_logging()
 
@@ -567,7 +615,6 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Connection Error: {message}", 8000)
 
     def _on_worker_disconnected(self) -> None:
-        """Guaranteed single cleanup slot after SensorWorker releases the COM port."""
         if self.is_logging and not self._stopping_log:
             self.toggle_logging()
 
@@ -596,7 +643,6 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def on_new_data(self, data_batch: list[tuple[int, int, float, float, float]]) -> None:
-        """Process incoming validated 3D batches from SensorWorker."""
         if not data_batch:
             return
 
@@ -649,14 +695,11 @@ class MainWindow(QMainWindow):
         bz_arr = np.asarray(bz_list, dtype=np.float64)
         b_arr = np.asarray(b_list, dtype=np.float64)
 
-        # 1. Push into fast NumPy ring buffer for AC/FFT
         self.ac_buffer.append_batch(t_arr, bx_arr, by_arr, bz_arr, b_arr)
 
-        # 2. Enqueue AC binary batch if AC logging is active
         if ac_log_batch and self.log_queue is not None:
             self.log_queue.put(ac_log_batch)
 
-        # 3. Exact sample-count block averaging for DC (jitter-free, 50 Hz notch)
         dc_points = self.dc_averager.push_batch(t_arr, bx_arr, by_arr, bz_arr)
         if dc_points:
             for pt_t, pt_x, pt_y, pt_z, pt_b in dc_points:
@@ -666,7 +709,6 @@ class MainWindow(QMainWindow):
                 self.dc_plot_z.append(pt_z)
                 self.dc_plot_b.append(pt_b)
 
-            # Update big numeric readouts with latest DC block
             _, last_x, last_y, last_z, last_b = dc_points[-1]
             self.dc_tab.update_values(last_x, last_y, last_z, last_b)
             self._dc_dirty = True
@@ -751,7 +793,7 @@ class MainWindow(QMainWindow):
 
         self.ac_tab.update_fft_plot(
             freqs=freqs,
-            amplitudes=self.ac_avg_fft_data,
+            amplitudes_gauss=self.ac_avg_fft_data,
             source=source,
             window_size=need,
             sample_rate_hz=float(self.sample_rate_hz),
@@ -813,7 +855,9 @@ class MainWindow(QMainWindow):
         self.lbl_diag_crc.setStyleSheet(warn_style if crc > 0 else base_style)
 
         if self._overrange_active:
-            self.lbl_diag_range.setText(f"OVERRANGE (>±{SENSOR_FULL_SCALE_GAUSS:.1f} G)")
+            unit_sym, scale, _ = MAGNETIC_UNITS[self.display_unit_key]
+            limit_val = SENSOR_FULL_SCALE_GAUSS * scale
+            self.lbl_diag_range.setText(f"OVERRANGE (>±{limit_val:g} {unit_sym})")
             self.lbl_diag_range.setStyleSheet(warn_style)
         else:
             self.lbl_diag_range.setText("Range: OK")
@@ -824,7 +868,7 @@ class MainWindow(QMainWindow):
             self.lbl_diag_hw.setStyleSheet(base_style)
 
     # ------------------------------------------------------------------
-    # Data Logging & Offline Viewer
+    # Data Logging
     # ------------------------------------------------------------------
 
     def browse_log_file(self) -> None:
@@ -881,8 +925,10 @@ class MainWindow(QMainWindow):
                 dc_rate_hz=self.dc_averager.effective_rate_hz,
                 port=self._current_port,
                 device_info=self._device_info_text,
+                notes=self.log_notes_edit.text(),
                 parent=self,
             )
+            self._last_meta_path = self.log_thread.meta_filepath
             self.log_thread.loggingError.connect(
                 lambda msg: self.statusBar().showMessage(f"Log Error: {msg}", 8000)
             )
@@ -900,6 +946,7 @@ class MainWindow(QMainWindow):
             self.log_start_button.setStyleSheet("background-color: #d9534f; color: white; font-weight: bold;")
             self.log_file_edit.setEnabled(False)
             self.log_browse_button.setEnabled(False)
+            self.log_notes_edit.setEnabled(False)
             self.chk_log_timestamp.setEnabled(False)
             self.log_mode_ac.setEnabled(False)
             self.log_mode_dc.setEnabled(False)
@@ -926,48 +973,58 @@ class MainWindow(QMainWindow):
         self.log_start_button.setEnabled(self.connected)
         self.log_file_edit.setEnabled(True)
         self.log_browse_button.setEnabled(True)
+        self.log_notes_edit.setEnabled(True)
         self.chk_log_timestamp.setEnabled(True)
         self.log_mode_ac.setEnabled(True)
         self.log_mode_dc.setEnabled(True)
         self.lbl_diag_log.setText("Log: Idle")
+
+        if self._last_meta_path and os.path.exists(self._last_meta_path):
+            self.log_viewer_tab.set_last_recorded_file(self._last_meta_path)
+
         self.statusBar().showMessage("Logging stopped and flushed safely.", 5000)
 
-    def open_log_viewer(self) -> None:
-        if self._log_viewer is None:
-            self._log_viewer = LogViewerWindow(parent=None)
-        self._log_viewer.show()
-        self._log_viewer.raise_()
-        self._log_viewer.activateWindow()
-
     # ------------------------------------------------------------------
-    # Stylesheets & Window Shutdown
+    # Right-Click UI Theme & Stylesheet Menu
     # ------------------------------------------------------------------
 
     def show_style_context_menu(self, position) -> None:
         context_menu = QMenu(self)
 
-        default_action = context_menu.addAction("Default (Fusion)")
-        default_action.triggered.connect(lambda: self.load_stylesheet(""))
+        theme_group = QActionGroup(context_menu)
+        theme_group.setExclusive(True)
+
+        theme_entries = [
+            ("UI Theme: System (Fusion)", APP_THEME_SYSTEM),
+            ("UI Theme: Dark", APP_THEME_DARK),
+            ("UI Theme: Light", APP_THEME_LIGHT),
+        ]
+        for label, mode in theme_entries:
+            act = context_menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(not self.current_stylesheet_path and self.app_theme_mode == mode)
+            theme_group.addAction(act)
+            act.triggered.connect(lambda checked, m=mode: self.set_app_theme(m))
+
+        context_menu.addSeparator()
 
         load_custom_action = context_menu.addAction("Load Custom .css...")
         load_custom_action.triggered.connect(self.load_custom_style_file)
 
-        context_menu.addSeparator()
-
         design_dir = resource_path("design")
         if os.path.isdir(design_dir):
             css_files = [f for f in os.listdir(design_dir) if f.lower().endswith(".css")]
-            for filename in sorted(css_files):
-                style_name = os.path.splitext(filename)[0].replace("_", " ").capitalize()
-                full_path = os.path.join(design_dir, filename)
-                action = context_menu.addAction(style_name)
-                action.triggered.connect(lambda checked, path=full_path: self.load_stylesheet(path))
-            if not css_files:
-                empty_act = context_menu.addAction("(no .css files in 'design')")
-                empty_act.setEnabled(False)
-        else:
-            no_css_action = context_menu.addAction("('design' folder not found)")
-            no_css_action.setEnabled(False)
+            if css_files:
+                context_menu.addSeparator()
+                for filename in sorted(css_files):
+                    style_name = os.path.splitext(filename)[0].replace("_", " ").capitalize()
+                    full_path = os.path.join(design_dir, filename)
+                    action = context_menu.addAction(f"CSS: {style_name}")
+                    action.setCheckable(True)
+                    action.setChecked(self.current_stylesheet_path == full_path)
+                    action.triggered.connect(
+                        lambda checked, path=full_path: self.load_stylesheet(path)
+                    )
 
         context_menu.exec(self.mapToGlobal(position))
 
@@ -978,20 +1035,21 @@ class MainWindow(QMainWindow):
         if filepath:
             self.load_stylesheet(filepath)
 
-    def load_stylesheet(self, file_path: str) -> None:
+    def load_stylesheet(self, file_path: str, save: bool = True) -> None:
         if not file_path:
-            self.setStyleSheet("")
-            self.current_stylesheet_path = ""
-        else:
-            css_file = QFile(file_path)
-            if not css_file.open(QFile.OpenModeFlag.ReadOnly | QFile.OpenModeFlag.Text):
-                self.statusBar().showMessage(f"Error: Cannot open style file {file_path}", 5000)
-                return
-            stream = QTextStream(css_file)
-            self.setStyleSheet(stream.readAll())
-            css_file.close()
-            self.current_stylesheet_path = file_path
-        self.save_settings()
+            self.set_app_theme(APP_THEME_SYSTEM, save=save)
+            return
+
+        css_file = QFile(file_path)
+        if not css_file.open(QFile.OpenModeFlag.ReadOnly | QFile.OpenModeFlag.Text):
+            self.statusBar().showMessage(f"Error: Cannot open style file {file_path}", 5000)
+            return
+        stream = QTextStream(css_file)
+        self.setStyleSheet(stream.readAll())
+        css_file.close()
+        self.current_stylesheet_path = file_path
+        if save:
+            self.save_settings()
 
     def closeEvent(self, event) -> None:
         self.statusBar().showMessage("Closing application, please wait...")
@@ -1009,8 +1067,5 @@ class MainWindow(QMainWindow):
         if self.sensor_worker is not None and self.sensor_worker.isRunning():
             self.sensor_worker.stop()
             self.sensor_worker.wait(2500)
-
-        if self._log_viewer is not None:
-            self._log_viewer.close()
 
         event.accept()

@@ -33,6 +33,17 @@ SENSOR_FULL_SCALE_GAUSS = 1.0       # +/-100,000 nT = +/-1.0 G (guaranteed accur
 SENSOR_SATURATION_GAUSS = 1.4       # Approx. +/-14 V analog rail limit
 HARD_OUTLIER_GAUSS = 20.0           # Sanity ceiling for corrupted/impossible values
 
+# --- Display Units (internal storage & logs remain in Gauss) ---
+# unit_key -> (display_symbol, scale_from_gauss, decimal_places)
+MAGNETIC_UNITS: dict[str, tuple[str, float, int]] = {
+    "G": ("Gauss", 1.0, 5),
+    "mG": ("mG", 1_000.0, 2),
+    "uG": ("µG", 1_000_000.0, 1),
+    "uT": ("µT", 100.0, 3),
+    "nT": ("nT", 100_000.0, 1),
+}
+DEFAULT_UNIT_KEY = "G"
+
 # --- AC / FFT Configuration ---
 FFT_WINDOW_SIZES = (512, 1024, 2048, 4096)
 DEFAULT_FFT_WINDOW_SIZE = 1024

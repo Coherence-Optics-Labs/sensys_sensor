@@ -258,3 +258,22 @@ def is_overrange_gauss(
         or abs(by) > full_scale_gauss
         or abs(bz) > full_scale_gauss
     )
+
+
+def find_top_peaks(
+    freqs: np.ndarray,
+    values: np.ndarray,
+    top_k: int = 3,
+    min_distance_bins: int = 3,
+) -> list[tuple[float, float]]:
+    """Find up to `top_k` highest local spectral peaks as `(frequency_hz, amplitude)`."""
+    if len(freqs) < 3 or len(values) != len(freqs) or top_k <= 0:
+        return []
+
+    peaks, _ = sp_signal.find_peaks(values, distance=max(1, int(min_distance_bins)))
+    if len(peaks) == 0:
+        idx = int(np.argmax(values))
+        return [(float(freqs[idx]), float(values[idx]))]
+
+    order = np.argsort(values[peaks])[::-1][:top_k]
+    return [(float(freqs[peaks[i]]), float(values[peaks[i]])) for i in order]

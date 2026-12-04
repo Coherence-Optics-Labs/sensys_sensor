@@ -75,6 +75,7 @@ class DataLoggerThread(QThread):
         port: str = "",
         device_info: str = "",
         sensor_model: str = SENSOR_MODEL_DEFAULT,
+        notes: str = "",
         max_ac_samples_per_file: int = MAX_AC_SAMPLES_PER_FILE,
         max_dc_lines_per_file: int = MAX_DC_LINES_PER_FILE,
         parent=None,
@@ -88,6 +89,7 @@ class DataLoggerThread(QThread):
         self.port = port
         self.device_info = device_info
         self.sensor_model = sensor_model
+        self.notes = notes.strip()
 
         self.base_prefix, self.file_ext = os.path.splitext(self.filepath)
         self.meta_filepath = f"{self.base_prefix}_meta.json"
@@ -123,6 +125,7 @@ class DataLoggerThread(QThread):
             "sensor_model": self.sensor_model,
             "port": self.port,
             "device_info": self.device_info,
+            "notes": self.notes,
             "units": "Gauss",
             "binary_format": BINARY_SAMPLE_FORMAT if self.mode == "ac" else None,
             "fields": (
